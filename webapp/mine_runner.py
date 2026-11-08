@@ -14,14 +14,18 @@ _cache_lock = threading.Lock()
 
 def cached(endpoint, params, refresh=False):
     """Cache successful payloads; serialize fills to avoid duplicate CLI runs."""
-    key = (endpoint, tuple(sorted(params.items())))
+    argv = build_argv(endpoint, params)
+    key = (endpoint, tuple(argv))
     ttl = float(os.environ.get("MINEPICK_WEB_TTL", "60"))
     with _cache_lock:
         entry = _cache.get(key)
         if not refresh and entry is not None and time.monotonic() - entry[0] < ttl:
             return entry[1]
-        payload = run_cli(build_argv(endpoint, params))
+        payload = run_cli(argv)
+        _cache.pop(key, None)
         _cache[key] = (time.monotonic(), payload)
+        while len(_cache) > 128:
+            del _cache[next(iter(_cache))]
         return payload
 
 
@@ -43,14 +47,24 @@ class QuotaError(CliRunnerError):
         super().__init__(payload, status)
 
 
-class CliTimeoutError(CliRunnerError):
+class CliTimeoutError(CliRunnerError, TimeoutError):
     def __init__(self, payload=None, status=504):
         super().__init__(payload if payload is not None else {"error": "cli_timeout"}, status)
 
 
 def build_argv(endpoint, params):
     """Translate explicit query overrides; leave config defaults to the CLI."""
-    params = {key: value for key, value in params.items() if value not in ("", None)}
+    allowed = {
+        "summary": {"cost", "farm", "rig", "offline", "no_live_stats"},
+        "hive": {"cost", "farm", "rig", "offline", "no_live_stats"},
+        "inventory": set(),
+        "rankings/device": {"kind", "device", "cost"},
+        "rankings/coin": {"coin", "cost"},
+    }
+    if endpoint not in allowed:
+        raise ValueError(f"Unknown endpoint: {endpoint}")
+    params = {key: value for key, value in params.items()
+              if key in allowed[endpoint] and value not in ("", None)}
     if endpoint == "summary":
         argv = ["--hive", "--summary", "--format", "json"]
     elif endpoint == "hive":
@@ -58,7 +72,10 @@ def build_argv(endpoint, params):
     elif endpoint == "inventory":
         argv = ["--hive", "--inventory-only", "--format", "json"]
     elif endpoint == "rankings/device":
-        argv = ["--kind", str(params.get("kind", "gpu")), "--device", str(params["device"])]
+        kind = str(params.get("kind", "gpu"))
+        if kind not in ("gpu", "cpu", "asic", "fpga", "depin"):
+            raise ValueError(f"Invalid kind: {kind}")
+        argv = ["--kind", kind, "--device", str(params["device"])]
     elif endpoint == "rankings/coin":
         argv = ["--coin", str(params["coin"])]
     else:
@@ -88,12 +105,13 @@ def run_cli(argv, timeout=None):
     try:
         payload = json.loads(result.stdout)
     except ValueError:
-        payload = {"error": "cli_failed", "detail": result.stderr[-2000:]}
         if result.returncode == 2:
-            raise QuotaError(payload)
-        raise CliError(payload)
+            raise CliError({"error": "cli_failed", "detail": result.stderr[-2000:][:300]}, status=400)
+        raise CliError({"error": "cli_failed", "detail": result.stderr[-2000:]})
     if result.returncode == 2:
-        raise QuotaError(payload)
+        if isinstance(payload, dict) and "error" in payload:
+            raise QuotaError(payload)
+        raise CliError({"error": "cli_failed", "detail": result.stderr[-2000:][:300]}, status=400)
     if result.returncode != 0 or (isinstance(payload, dict) and "error" in payload):
         raise CliError(payload)
     return payload
