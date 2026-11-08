@@ -99,6 +99,19 @@ def test_connections() -> dict:
             continue
         try:
             code, body = probe(url, headers)
+            if service == "hiveos" and code == 403 and config.get("FARMS", ""):
+                fid = config["FARMS"].split(",", 1)[0]
+                try:
+                    farm_code, farm_body = probe(f"{url}/{fid}/workers", headers)
+                    farm_error = (isinstance(farm_body, dict)
+                                  and "title" in farm_body and "detail" in farm_body)
+                    ok = farm_code == 200 and farm_body is not _NON_JSON and not farm_error
+                except Exception:
+                    ok = False
+                detail = (f"farm-scoped key: /farms 403, farm {fid} accessible" if ok
+                          else "HTTP 403 Forbidden (farm-scoped probe also failed)")
+                results[service] = {"ok": ok, "detail": detail}
+                continue
             api_error = isinstance(body, dict) and "title" in body and "detail" in body
             ok = code == 200 and body is not _NON_JSON and not api_error
             if code != 200:

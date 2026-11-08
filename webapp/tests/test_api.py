@@ -239,6 +239,58 @@ def test_connections_status_mapping(isolated_config, monkeypatch, code, body, ok
     assert hashrate_key not in response.text and hive_key not in response.text
 
 
+def test_connections_farm_scoped_key(isolated_config, monkeypatch):
+    hive_key = "hive-private-token"
+    isolated_config.write_text(f"HIVEOS_API_KEY={hive_key}\nFARMS=farmA,farmB\n")
+    calls = []
+    def fake_probe(url, headers, timeout=15):
+        calls.append((url, headers, timeout))
+        return (200, {"data": []}) if url.endswith("/farmA/workers") else (403, None)
+    monkeypatch.setattr(server, "probe", fake_probe)
+    response = client.post("/api/config/test")
+    assert response.status_code == 200
+    assert response.json()["hiveos"] == {
+        "ok": True,
+        "detail": "farm-scoped key: /farms 403, farm farmA accessible",
+    }
+    assert calls == [
+        ("https://api2.hiveos.farm/api/v2/farms", {"Authorization": f"Bearer {hive_key}"}, 15),
+        ("https://api2.hiveos.farm/api/v2/farms/farmA/workers", {"Authorization": f"Bearer {hive_key}"}, 15),
+    ]
+    assert hive_key not in response.text
+    assert "farmB" not in response.text
+
+
+@pytest.mark.parametrize("code,body", [
+    (403, {"detail": "private upstream text"}),
+    (200, {"title": "private title", "detail": "private upstream text"}),
+    (200, server._NON_JSON),
+    ("exception", None),
+])
+def test_connections_farm_scoped_probe_failed(isolated_config, monkeypatch, code, body):
+    isolated_config.write_text("HIVEOS_API_KEY=hive-private-token\nFARMS=farmA,farmB\n")
+    calls = []
+    def fake_probe(url, headers, timeout=15):
+        calls.append(url)
+        if url.endswith("/workers"):
+            if code == "exception":
+                raise RuntimeError("hive-private-token private upstream text")
+            return code, body
+        return 403, None
+    monkeypatch.setattr(server, "probe", fake_probe)
+    response = client.post("/api/config/test")
+    assert response.status_code == 200
+    assert response.json()["hiveos"] == {
+        "ok": False,
+        "detail": "HTTP 403 Forbidden (farm-scoped probe also failed)",
+    }
+    assert calls == [
+        "https://api2.hiveos.farm/api/v2/farms",
+        "https://api2.hiveos.farm/api/v2/farms/farmA/workers",
+    ]
+    assert "private" not in response.text
+
+
 def test_connections_exception_redacts(isolated_config, monkeypatch):
     from urllib.parse import quote, quote_plus
     secret = "private key/+?&value"
