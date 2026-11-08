@@ -97,6 +97,12 @@ th[data-sort]:hover, th.sortable:hover { color: var(--text); }
 .empty-state p { margin-top: 8px; max-width: 54ch; color: var(--muted); }
 .error-banner, .warning-banner { border: 1px solid rgb(248 113 113 / .35); border-radius: var(--radius-sm); padding: 14px 16px; margin-bottom: 20px; color: var(--bad); background: rgb(248 113 113 / .06); overflow-wrap: anywhere; }
 .warning-banner { border-color: rgb(251 191 36 / .35); color: var(--warn); background: rgb(251 191 36 / .06); }
+.opportunity-banner { border: 1px solid rgb(52 211 153 / .35); border-radius: var(--radius-sm); padding: 14px 16px; margin-bottom: 20px; color: var(--good); background: rgb(52 211 153 / .06); }
+.stat-detail.good { color: var(--good); }
+.chip.unmatched-chip { color: var(--warn); border-color: rgb(251 191 36 / .35); }
+.profit-source { display: block; font-size: 11px; }
+#dashboard-error { white-space: pre-wrap; }
+#dashboard-loading:not([hidden]) { display: inline-flex; align-items: center; gap: 8px; min-height: 38px; color: var(--muted); }
 .toast-container { position: fixed; right: 24px; bottom: 24px; z-index: 50; display: grid; gap: 10px; width: min(420px, calc(100vw - 32px)); }
 .toast { display: flex; align-items: start; gap: 14px; padding: 14px 16px; border: 1px solid var(--border2); border-radius: var(--radius-sm); background: var(--panel2); color: var(--text); box-shadow: 0 12px 32px rgb(0 0 0 / .25); overflow-wrap: anywhere; }
 .toast-message { flex: 1; white-space: pre-wrap; }

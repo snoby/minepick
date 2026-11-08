@@ -189,7 +189,139 @@ function renderPlaceholder(name) {
   view.innerHTML = `<header class="view-header"><div><h1>${name}</h1><p>minepick fleet console</p></div></header>
     <section class="panel empty-state" aria-label="${name} placeholder"><h2>${name} view</h2><p>This view is not connected yet. Data and controls will appear here once the view is implemented.</p></section>`;
 }
-function renderDashboard() { renderPlaceholder("Dashboard"); }
+let dashboardRequest = 0;
+let dashboardUpdatedAt = null;
+
+async function renderDashboard(options = {}) {
+  const request = ++dashboardRequest;
+  const view = document.getElementById("view");
+  let saved = {};
+  try { saved = JSON.parse(localStorage.getItem("minepick.dash") || "{}") || {}; } catch { /* Use defaults. */ }
+  // Keep the mounted controls during refresh so edits and keyboard focus survive.
+  if (!document.getElementById("dashboard-controls")) {
+    view.innerHTML = `<header class="view-header"><div><h1>Dashboard</h1><p>Fleet profitability and switch opportunities</p></div></header>
+      <form id="dashboard-controls" class="toolbar">
+        <label class="field">Power cost ($/kWh)<input id="dash-cost" name="cost" type="number" step="0.01" placeholder="config default"></label>
+        <label class="field">Farm filter<input id="dash-farm" name="farm" type="text" placeholder="All configured farms"></label>
+        <label class="field">Rig regex<input id="dash-rig" name="rig" type="text" placeholder="All rigs"></label>
+        <label class="toggle"><input id="dash-offline" name="offline" type="checkbox">Include offline</label>
+        <button id="dash-refresh" type="submit" class="btn primary">Refresh</button>
+        <span id="dashboard-loading" role="status" hidden><span class="spinner" aria-hidden="true"></span> Loading fleet…</span>
+      </form>
+      <div id="dashboard-error" class="error-banner" role="alert" hidden></div>
+      <div id="dashboard-data"></div>`;
+    for (const key of ["cost", "farm", "rig"]) document.getElementById(`dash-${key}`).value = typeof saved[key] === "string" ? saved[key] : "";
+    document.getElementById("dash-offline").checked = saved.offline === true;
+    const form = document.getElementById("dashboard-controls");
+    form.addEventListener("input", persistDashboardControls);
+    form.addEventListener("change", persistDashboardControls);
+    form.addEventListener("submit", event => { event.preventDefault(); refreshView(); });
+    if (state.summary) paintDashboard(state.summary);
+  }
+  const controls = persistDashboardControls();
+  const params = new URLSearchParams();
+  for (const key of ["cost", "farm", "rig"]) if (controls[key].trim()) params.set(key, controls[key].trim());
+  if (controls.offline) params.set("offline", "1");
+  if (options.refresh) params.set("refresh", "1");
+  const loading = document.getElementById("dashboard-loading");
+  const button = document.getElementById("dash-refresh");
+  const data = document.getElementById("dashboard-data");
+  const banner = document.getElementById("dashboard-error");
+  loading.hidden = false;
+  button.disabled = true;
+  data.setAttribute("aria-busy", "true");
+  const current = () => request === dashboardRequest && state.view === "dashboard" && data.isConnected;
+  try {
+    const summary = await api(`/api/summary?${params}`);
+    if (summary.error) throw { error: errorText(summary.error), detail: errorText(summary.detail) };
+    if (summary.mode !== "summary" || !Array.isArray(summary.rigs)) throw { error: "Invalid summary response", detail: "Expected mode summary and a rigs array." };
+    if (!current()) return;
+    state.summary = summary;
+    dashboardUpdatedAt = new Date();
+    paintDashboard(summary);
+    banner.hidden = true;
+    markUpdated(dashboardUpdatedAt);
+  } catch (error) {
+    if (!current()) return;
+    banner.textContent = [error.error || error.message || "Unable to load fleet", error.detail].filter(Boolean).join(": ")
+      + (dashboardUpdatedAt ? ` · Stale — last successful update ${dashboardUpdatedAt.toLocaleString()}` : " · No successful update yet.");
+    banner.hidden = false;
+  } finally {
+    if (current()) {
+      loading.hidden = true;
+      button.disabled = false;
+      data.setAttribute("aria-busy", "false");
+    }
+  }
+}
+
+function persistDashboardControls() {
+  const values = {};
+  for (const key of ["cost", "farm", "rig"]) values[key] = document.getElementById(`dash-${key}`).value;
+  values.offline = document.getElementById("dash-offline").checked;
+  try { localStorage.setItem("minepick.dash", JSON.stringify(values)); } catch { /* Session-only controls. */ }
+  return values;
+}
+
+function paintDashboard(summary) {
+  const rigs = summary.rigs;
+  const switches = summary.switches || [];
+  const unmatched = summary.unmatched_models || [];
+  const delta = numeric(summary.fleet_best_profit_day) !== null && numeric(summary.fleet_profit_day) !== null
+    ? summary.fleet_best_profit_day - summary.fleet_profit_day : null;
+  const signedMoney = value => `${value >= 0 ? "+" : ""}${fmtMoney(value)}`;
+  const gains = switches.reduce((total, item) => total + (numeric(item.gain_day) ?? 0), 0);
+  const missing = switches.some(item => numeric(item.gain_day) === null);
+  // Include farm in the identity: different farms can have identically named rigs.
+  const switchMap = new Map(switches.map(item => [JSON.stringify([item.farm, item.rig]), item]));
+  const singleFarm = new Set(rigs.map(rig => rig.farm)).size <= 1;
+  const chips = values => values.length ? values.map(value => `<span class="chip">${esc(value)}</span>`).join(" ") : "–";
+  const columns = [["rig", "Rig"], ["gpus", "GPUs", true], ["mining", "Mining"], ["best", "Best"], ["split", "Split"], ["status", "Status"], ["profit", "$/day", true], ["watts", "Watts", true], ["efficiency", "$/day/W", true], ["gain", "+if switched", true]];
+  const cell = (label, html, value, number = false) => `<td data-label="${esc(label)}" data-sort-value="${esc(value ?? "")}"${number ? ' class="numeric"' : ""}>${html}</td>`;
+  const rows = rigs.map(rig => {
+    let name = String(rig.rig);
+    if (singleFarm && rig.farm && name.startsWith(String(rig.farm))) {
+      const rest = name.slice(String(rig.farm).length);
+      if (/^\s*[/|:–—-]/.test(rest)) name = rest.replace(/^\s*[/|:–—-]\s*/, "");
+    }
+    const displayName = singleFarm ? name : `${rig.farm} / ${name}`;
+    const star = rig.pareto === true ? '<span class="pareto" title="Pareto-efficient rig" aria-label="Pareto-efficient"></span> ' : rig.pareto === false ? '<span class="muted" title="Not Pareto-efficient">★</span> ' : "";
+    const live = numeric(rig.live_profit_day) !== null;
+    const profit = live ? rig.live_profit_day : rig.profit_day;
+    const opportunity = switchMap.get(JSON.stringify([rig.farm, rig.rig]));
+    const gain = opportunity ? numeric(opportunity.gain_day) : null;
+    const gainHtml = !opportunity ? "–" : gain === null ? '<span class="muted">+? coin data missing</span>' : `<span class="good">${signedMoney(gain)}</span>`;
+    const mining = Array.isArray(rig.mining) ? rig.mining : [];
+    const split = Object.entries(rig.coin_split || {}).map(([coin, count]) => `${count}x${coin}`);
+    return `<tr>${cell("Rig", `${star}${esc(displayName)}`, displayName)}
+      ${cell("GPUs", esc(fmtNum(rig.gpus)), rig.gpus, true)}
+      ${cell("Mining", chips(mining), mining.join(" "))}
+      ${cell("Best", esc(rig.best_coin || "–"), rig.best_coin)}
+      ${cell("Split", chips(split), split.join(" "))}
+      ${cell("Status", rig.already_mining ? '<span class="optimal">optimal</span>' : '<span class="switch">mixed/switch</span>', rig.already_mining ? "optimal" : "mixed/switch")}
+      ${cell("$/day", `${live ? fmtMoney(profit) : `<strong>${fmtMoney(profit)}</strong>`} ${live ? '<span class="live">LIVE</span>' : ""}<span class="profit-source muted">${esc(live ? "live" : "estimate")}</span>`, profit, true)}
+      ${cell("Watts", fmtW(rig.rig_watts), rig.rig_watts, true)}
+      ${cell("$/day/W", fmtMoney(rig.profit_per_watt, 3), rig.profit_per_watt, true)}
+      ${cell("+if switched", gainHtml, gain, true)}</tr>`;
+  }).join("");
+  document.getElementById("dashboard-data").innerHTML = `
+    <section class="stats-grid" aria-label="Fleet statistics">
+      <article class="stat-card"><h2 class="stat-label">Mining now $/day</h2><strong class="stat-value">${fmtMoney(summary.fleet_profit_day)}</strong><p class="stat-detail">${fmtMoney(summary.fleet_profit_day)}/day · ${fmtMoney(summary.fleet_profit_month)}/month</p></article>
+      <article class="stat-card"><h2 class="stat-label">Best-coin potential $/day</h2><strong class="stat-value">${fmtMoney(summary.fleet_best_profit_day)}</strong><p class="stat-detail${delta > 0 ? " good" : ""}">${delta === null ? "–" : signedMoney(delta)}/day vs mining now</p></article>
+      <article class="stat-card"><h2 class="stat-label">Profitable rigs</h2><strong class="stat-value">${esc(fmtNum(summary.profitable_rigs))} / ${esc(fmtNum(rigs.length))}</strong><p class="stat-detail">At current power cost</p></article>
+      <article class="stat-card"><h2 class="stat-label">Fleet GPUs</h2><strong class="stat-value">${esc(fmtNum(summary.gpus_total))}</strong>${unmatched.length ? `<span class="chip unmatched-chip" title="${esc(unmatched.join(", "))}">${esc(unmatched.length)} unmatched models</span>` : '<p class="stat-detail">All models matched</p>'}</article>
+    </section>
+    ${switches.length ? `<aside id="dashboard-switches" class="opportunity-banner">Switching could add ${signedMoney(gains)}/day${missing ? " (+? on rigs with missing coin data)" : ""}</aside>` : ""}
+    ${(summary.skipped_farms || []).length ? `<aside class="warning-banner">Skipped farms: ${summary.skipped_farms.map(item => `${esc(item.farm || item.farm_id)} — ${esc(item.reason)}`).join("; ")}</aside>` : ""}
+    <section aria-label="Fleet rigs"><div class="section-header"><h2>Rigs</h2><span class="muted">${esc(rigs.length)} rigs</span></div>
+      ${rigs.length ? `<div class="table-wrap"><table id="dashboard-rigs" class="rigs-table"><thead><tr>${columns.map(([key, label, number]) => `<th scope="col" data-sort="${key}"${number ? ' data-type="number" class="numeric"' : ""}>${esc(label)}</th>`).join("")}</tr></thead><tbody>${rows}</tbody></table></div>` : '<div class="panel empty-state"><h3>No rigs found</h3><p>Adjust the farm or rig filters, or include offline rigs, then refresh.</p></div>'}
+    </section>`;
+  const table = document.getElementById("dashboard-rigs");
+  if (table) {
+    if (!sortState[table.id]) sortState[table.id] = { key: "profit", direction: "desc" };
+    sortableTable(table);
+  }
+}
 function renderRigs() { renderPlaceholder("Rigs"); }
 function renderInventory() { renderPlaceholder("Inventory"); }
 function renderRankings() { renderPlaceholder("Rankings"); }
@@ -203,6 +335,7 @@ async function router(options = {}) {
     window.history.replaceState(null, "", "#/dashboard");
   }
   state.view = route;
+  resetRefreshTimer();
   document.title = `minepick · ${route[0].toUpperCase()}${route.slice(1)}`;
   document.querySelectorAll(".view-tabs a").forEach(link => {
     if (link.getAttribute("href") === `#/${route}`) link.setAttribute("aria-current", "page");
@@ -218,7 +351,11 @@ async function router(options = {}) {
 function resetRefreshTimer() {
   clearInterval(state.refreshTimer);
   state.refreshTimer = null;
-  if (state.refresh !== "off") state.refreshTimer = setInterval(refreshView, Number(state.refresh) * 60 * 1000);
+  if (state.refresh !== "off" && state.view === "dashboard") {
+    state.refreshTimer = setInterval(() => {
+      if (state.view === "dashboard") return refreshView();
+    }, Number(state.refresh) * 60 * 1000);
+  }
 }
 
 async function refreshView() {
