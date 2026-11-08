@@ -31,6 +31,69 @@ def config_keys(payload):
     return {entry["key"]: entry for entry in payload["keys"]}
 
 
+@pytest.fixture
+def runner(monkeypatch):
+    import mine_runner
+    monkeypatch.setattr(mine_runner, "_cache", {})
+    return mine_runner
+
+
+@pytest.mark.parametrize("path,expected", [
+    ("/api/summary?cost=0.1&farm=123", ["--hive", "--summary", "--format", "json", "--cost", "0.1", "--farm", "123"]),
+    ("/api/hive", ["--hive", "--format", "json"]),
+    ("/api/inventory", ["--hive", "--inventory-only", "--format", "json"]),
+    ("/api/rankings/device?device=5090&kind=gpu", ["--kind", "gpu", "--device", "5090"]),
+    ("/api/rankings/coin?coin=BTC", ["--coin", "BTC"]),
+])
+def test_data_endpoints(runner, monkeypatch, path, expected):
+    calls = []
+    def run_cli(argv):
+        calls.append(argv)
+        return {"mode": "summary", "rigs": []}
+    monkeypatch.setattr(runner, "run_cli", run_cli)
+    response = client.get(path)
+    assert response.status_code == 200
+    assert response.json() == {"mode": "summary", "rigs": []}
+    assert calls == [expected]
+
+
+@pytest.mark.parametrize("path", [
+    "/api/rankings/device", "/api/rankings/device?device=",
+    "/api/rankings/coin", "/api/rankings/coin?coin=",
+    "/api/summary?cost=oops",
+])
+def test_invalid_data_params(runner, monkeypatch, path):
+    def unexpected_cli(argv):
+        pytest.fail("Invalid requests must not run the CLI")
+    monkeypatch.setattr(runner, "run_cli", unexpected_cli)
+    assert client.get(path).status_code == 400
+
+
+@pytest.mark.parametrize("error_type,status,payload", [
+    ("CliError", 502, {"error": "boom", "detail": "failed"}),
+    ("QuotaError", 429, {"error": "quota"}),
+    ("CliTimeoutError", 504, {"error": "cli_timeout"}),
+])
+def test_data_error_mapping(runner, monkeypatch, error_type, status, payload):
+    def run_cli(argv):
+        raise getattr(runner, error_type)(payload)
+    monkeypatch.setattr(runner, "run_cli", run_cli)
+    response = client.get("/api/summary")
+    assert response.status_code == status
+    assert response.json() == payload
+
+
+def test_data_refresh_is_not_a_cache_parameter(runner, monkeypatch):
+    calls = []
+    def cached(endpoint, params, refresh=False):
+        calls.append((endpoint, params, refresh))
+        return {"ok": True}
+    monkeypatch.setattr(runner, "cached", cached)
+    assert client.get("/api/summary?cost=&refresh=1").status_code == 200
+    assert client.get("/api/summary?refresh=0").status_code == 200
+    assert calls == [("summary", {"cost": ""}, True), ("summary", {}, False)]
+
+
 def test_config_round_trip(isolated_config):
     response = client.put("/api/config", json={"changes": [
         {"key": "POWER_COST", "value": "0.1"},

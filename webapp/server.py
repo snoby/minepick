@@ -8,11 +8,13 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 import config_store
+import mine_runner
 
 REPO_DIR = Path(__file__).resolve().parent.parent
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -110,6 +112,27 @@ def test_connections() -> dict:
             detail = detail[:200]
         results[service] = {"ok": ok, "detail": detail}
     return results
+
+
+@app.get("/api/summary")
+@app.get("/api/hive")
+@app.get("/api/inventory")
+@app.get("/api/rankings/device")
+@app.get("/api/rankings/coin")
+def get_data(request: Request):
+    """Pass query overrides through to the CLI and preserve upstream errors."""
+    endpoint = request.url.path.removeprefix("/api/")
+    params = dict(request.query_params)
+    refresh = params.pop("refresh", None) == "1"
+    required = {"rankings/device": "device", "rankings/coin": "coin"}.get(endpoint)
+    if required and not params.get(required):
+        raise HTTPException(status_code=400, detail=f"{required} is required")
+    try:
+        return mine_runner.cached(endpoint, params, refresh=refresh)
+    except mine_runner.CliRunnerError as exc:
+        return JSONResponse(status_code=exc.status, content=exc.payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 # Keep the root mount last so API routes take precedence.
