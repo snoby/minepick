@@ -6,6 +6,7 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from http import HTTPStatus
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
@@ -18,6 +19,7 @@ import mine_runner
 
 REPO_DIR = Path(__file__).resolve().parent.parent
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+_NON_JSON = object()
 
 app = FastAPI(title="minepick web")
 
@@ -71,7 +73,7 @@ def probe(url, headers, timeout=15):
             try:
                 body = json.loads(raw)
             except (ValueError, UnicodeDecodeError):
-                body = None
+                body = _NON_JSON
             return response.status, body
     except urllib.error.HTTPError as exc:
         code = exc.code
@@ -90,11 +92,6 @@ def test_connections() -> dict:
         ("hiveos", hiveos_key, "https://api2.hiveos.farm/api/v2/farms",
          {"Authorization": f"Bearer {hiveos_key}"}),
     )
-    # Redact before truncation so a boundary cannot expose a partial key.
-    secrets = set()
-    for key in (hashrate_key, hiveos_key):
-        if key:
-            secrets.update((key, urllib.parse.quote(key, safe=""), urllib.parse.quote_plus(key)))
     results = {}
     for service, key, url, headers in services:
         if not key:
@@ -102,14 +99,24 @@ def test_connections() -> dict:
             continue
         try:
             code, body = probe(url, headers)
-            ok = code == 200 and not (isinstance(body, dict) and "title" in body and "detail" in body)
-            detail = f"HTTP {code}"
+            api_error = isinstance(body, dict) and "title" in body and "detail" in body
+            ok = code == 200 and body is not _NON_JSON and not api_error
+            if code != 200:
+                try:
+                    reason = HTTPStatus(code).phrase
+                except ValueError:
+                    reason = "Unknown Status"
+                detail = f"HTTP {code} {reason}"
+            elif body is _NON_JSON:
+                detail = "HTTP 200 non-JSON response"
+            elif api_error:
+                detail = "HTTP 200 API error response"
+            else:
+                detail = "HTTP 200"
         except Exception as exc:
             ok = False
-            detail = f"{type(exc).__name__}: {exc}"
-            for secret in sorted(secrets, key=len, reverse=True):
-                detail = detail.replace(secret, "[redacted]")
-            detail = detail[:200]
+            # Exception messages can contain arbitrary encodings of credentials.
+            detail = type(exc).__name__
         results[service] = {"ok": ok, "detail": detail}
     return results
 

@@ -202,7 +202,7 @@ def test_health_config_file(isolated_config):
 def test_connections_unconfigured(isolated_config, monkeypatch):
     def unexpected_probe(*args, **kwargs):
         pytest.fail("Unconfigured services must not be probed")
-    monkeypatch.setattr(server, "probe", unexpected_probe, raising=False)
+    monkeypatch.setattr(server, "probe", unexpected_probe)
     response = client.post("/api/config/test")
     assert response.status_code == 200
     assert response.json() == {
@@ -211,23 +211,26 @@ def test_connections_unconfigured(isolated_config, monkeypatch):
     }
 
 
-@pytest.mark.parametrize("code,body,ok", [
-    (200, [], True), (200, {"title": "error", "detail": "bad"}, False),
-    (200, {"title": "not an error"}, True), (401, {}, False),
+@pytest.mark.parametrize("code,body,ok,detail", [
+    (200, [], True, "HTTP 200"),
+    (200, {"title": "error", "detail": "bad"}, False, "HTTP 200 API error response"),
+    (200, {"title": "not an error"}, True, "HTTP 200"),
+    (401, {}, False, "HTTP 401 Unauthorized"),
+    (403, {"detail": "private upstream text"}, False, "HTTP 403 Forbidden"),
 ])
-def test_connections_status_mapping(isolated_config, monkeypatch, code, body, ok):
+def test_connections_status_mapping(isolated_config, monkeypatch, code, body, ok, detail):
     hashrate_key, hive_key = "hashrate-secret-token", "hive-private-token"
     isolated_config.write_text(f"HASHRATE_NO_API_KEY={hashrate_key}\nHIVEOS_API_KEY={hive_key}\n")
     calls = []
     def fake_probe(url, headers, timeout=15):
         calls.append((url, headers, timeout))
         return (200, {}) if "hashrate.no" in url else (code, body)
-    monkeypatch.setattr(server, "probe", fake_probe, raising=False)
+    monkeypatch.setattr(server, "probe", fake_probe)
     response = client.post("/api/config/test")
     assert response.status_code == 200
     assert response.json() == {
         "hashrate_no": {"ok": True, "detail": "HTTP 200"},
-        "hiveos": {"ok": ok, "detail": f"HTTP {code}"},
+        "hiveos": {"ok": ok, "detail": detail},
     }
     assert calls == [
         (f"https://hashrate.no/api/v2/coins?apiKey={hashrate_key}", {}, 15),
@@ -236,21 +239,77 @@ def test_connections_status_mapping(isolated_config, monkeypatch, code, body, ok
     assert hashrate_key not in response.text and hive_key not in response.text
 
 
-def test_connections_exception_redacts_and_truncates(isolated_config, monkeypatch):
+def test_connections_exception_redacts(isolated_config, monkeypatch):
     from urllib.parse import quote, quote_plus
     secret = "private key/+?&value"
     isolated_config.write_text(f"HASHRATE_NO_API_KEY={secret}\n")
     def fake_probe(url, headers, timeout=15):
         raise RuntimeError(f"{url} {secret} {quote(secret, safe='')} {quote_plus(secret)} " + "x" * 300)
-    monkeypatch.setattr(server, "probe", fake_probe, raising=False)
+    monkeypatch.setattr(server, "probe", fake_probe)
     response = client.post("/api/config/test")
     assert response.status_code == 200
     result = response.json()["hashrate_no"]
     assert result["ok"] is False
-    assert result["detail"].startswith("RuntimeError: ")
+    assert result["detail"] == "RuntimeError"
     assert len(result["detail"]) <= 200
     for value in (secret, quote(secret, safe=""), quote_plus(secret)):
         assert value not in result["detail"]
+
+
+def test_connections_escaped_exception_redacts(isolated_config, monkeypatch):
+    secret = r"private\key-material"
+    isolated_config.write_text(f"HASHRATE_NO_API_KEY={secret}\n")
+    def fake_probe(url, headers, timeout=15):
+        raise KeyError(secret)
+    monkeypatch.setattr(server, "probe", fake_probe)
+    response = client.post("/api/config/test")
+    assert response.status_code == 200
+    result = response.json()["hashrate_no"]
+    assert result["ok"] is False
+    assert secret not in result["detail"]
+    assert repr(secret) not in result["detail"]
+    assert "key-material" not in result["detail"]
+    assert result["detail"] == "KeyError"
+
+
+@pytest.mark.parametrize("raw,ok,detail", [
+    (b'<html>private upstream text</html>', False, "HTTP 200 non-JSON response"),
+    (b'\xff', False, "HTTP 200 non-JSON response"),
+    (b'null', True, "HTTP 200"),
+    (b'{"title": "private title", "detail": "private key-material"}',
+     False, "HTTP 200 API error response"),
+])
+def test_connections_hashrate_response_body(isolated_config, monkeypatch, raw, ok, detail):
+    import io
+    import urllib.request
+    isolated_config.write_text("HASHRATE_NO_API_KEY=private-key-material\n")
+    class Response(io.BytesIO):
+        status = 200
+    def fake_urlopen(request, timeout):
+        assert request.full_url.startswith("https://hashrate.no/")
+        return Response(raw)
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    response = client.post("/api/config/test")
+    assert response.status_code == 200
+    assert response.json()["hashrate_no"] == {"ok": ok, "detail": detail}
+    assert "private" not in response.text
+
+
+def test_connections_http_error_safe_reason(isolated_config, monkeypatch):
+    from email.message import Message
+    import io
+    import urllib.request
+    from urllib.error import HTTPError
+    isolated_config.write_text("HASHRATE_NO_API_KEY=private-key-material\n")
+    body = io.BytesIO(b"private upstream body")
+    def fake_urlopen(request, timeout):
+        raise HTTPError(request.full_url, 401, "private-key-material", Message(), body)
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    response = client.post("/api/config/test")
+    assert response.status_code == 200
+    assert response.json()["hashrate_no"] == {"ok": False, "detail": "HTTP 401 Unauthorized"}
+    assert "private" not in response.text
+    assert body.closed
 
 
 def test_probe_uses_urllib(monkeypatch):
