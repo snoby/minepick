@@ -140,6 +140,41 @@ th[data-sort]:hover, th.sortable:hover { color: var(--text); }
   .rigs-table td::before, table.responsive td::before { content: attr(data-label); color: var(--muted); text-align: left; font-weight: 500; }
 }
 @media (max-width: 420px) { .stats-grid, .grid { grid-template-columns: 1fr; } }
+/* Remaining data views and config editor share the shell tokens. */
+.summary-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.loading-state:not([hidden]) { display: inline-flex; align-items: center; gap: 8px; min-height: 38px; color: var(--muted); }
+.rig-metrics { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 12px; }
+.rig-coins { margin-bottom: 18px; line-height: 2; }
+.rig-card h2, .rig-card p { overflow-wrap: anywhere; }
+.rankings-grid { align-items: start; }
+.rankings-grid > .panel { min-width: 0; }
+.ranking-form { display: grid; gap: 12px; margin: 20px 0; }
+.ranking-form .btn { justify-self: start; }
+.settings-section h2 { font-size: 12px; letter-spacing: .08em; color: var(--accent); margin-bottom: 22px; }
+.settings-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px; }
+.secret-row { display: flex; gap: 8px; }
+.secret-row input { flex: 1; min-width: 0; }
+.clear-key { display: inline-flex; gap: 6px; align-items: center; min-height: 28px; }
+.field-error { color: var(--bad); font-size: 12px; overflow-wrap: anywhere; }
+textarea[aria-invalid="true"] { border-color: var(--bad); }
+.save-bar { position: sticky; bottom: 16px; z-index: 5; padding: 16px; display: flex; flex-wrap: wrap; align-items: center; gap: 12px; background: var(--panel); border: 1px solid var(--border2); border-radius: var(--radius); box-shadow: 0 8px 30px rgb(0 0 0 / .35); }
+.unsaved-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--warn); }
+#settings-dirty-text { font-size: 12px; margin-right: auto; }
+.connection-results { display: flex; flex-wrap: wrap; gap: 8px; }
+.connection-chip { white-space: normal; overflow-wrap: anywhere; }
+.connection-chip.good { color: var(--good); border-color: var(--good); }
+.connection-chip.bad { color: var(--bad); border-color: var(--bad); }
+.config-footer { font-size: 12px; margin-top: 24px; overflow-wrap: anywhere; }
+[hidden] { display: none !important; }
+@media (max-width: 799px) {
+  .settings-fields, .rankings-grid { grid-template-columns: 1fr; }
+  .rig-card .card-header { flex-direction: column; align-items: flex-start; }
+  .rig-metrics { justify-content: flex-start; }
+  .summary-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .summary-strip .stat-value { font-size: 22px; }
+  .save-bar { bottom: 8px; }
+}
+@media (max-width: 420px) { .summary-strip { grid-template-columns: 1fr; } }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
 }

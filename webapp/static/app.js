@@ -27,6 +27,7 @@ function errorText(value) {
 }
 
 async function api(path, opts = {}) {
+  const { inlineValidation = false, ...fetchOptions } = opts;
   let response;
   try {
     const headers = new Headers(opts.headers || {});
@@ -34,7 +35,7 @@ async function api(path, opts = {}) {
     if (opts.body != null && !(opts.body instanceof FormData) && !headers.has("Content-Type")) {
       headers.set("Content-Type", "application/json");
     }
-    response = await fetch(path, { ...opts, headers });
+    response = await fetch(path, { ...fetchOptions, headers });
     let payload;
     try {
       payload = await response.json();
@@ -58,7 +59,7 @@ async function api(path, opts = {}) {
     };
     const quota = failure.status === 429 || /quota|rate.?limit|hashrate_no_api/i.test(`${failure.error} ${failure.detail}`);
     setStatus(quota ? "quota" : "error", quota ? "API quota or rate limit reached" : "API request failed");
-    toast([failure.error, failure.detail].filter(Boolean).join(": "), "error");
+    if (!(inlineValidation && failure.status === 400)) toast([failure.error, failure.detail].filter(Boolean).join(": "), "error");
     throw failure;
   }
 }
@@ -274,7 +275,7 @@ function paintDashboard(summary) {
   const missing = switches.some(item => numeric(item.gain_day) === null);
   // Include farm in the identity: different farms can have identically named rigs.
   const switchMap = new Map(switches.map(item => [JSON.stringify([item.farm, item.rig]), item]));
-  const singleFarm = new Set(rigs.map(rig => rig.farm)).size <= 1;
+  const singleFarm = summary.farms_checked?.length === 1;
   const chips = values => values.length ? values.map(value => `<span class="chip">${esc(value)}</span>`).join(" ") : "–";
   const columns = [["rig", "Rig"], ["gpus", "GPUs", true], ["mining", "Mining"], ["best", "Best"], ["split", "Split"], ["status", "Status"], ["profit", "$/day", true], ["watts", "Watts", true], ["efficiency", "$/day/W", true], ["gain", "+if switched", true]];
   const cell = (label, html, value, number = false) => `<td data-label="${esc(label)}" data-sort-value="${esc(value ?? "")}"${number ? ' class="numeric"' : ""}>${html}</td>`;
@@ -299,7 +300,7 @@ function paintDashboard(summary) {
       ${cell("Best", esc(rig.best_coin || "–"), rig.best_coin)}
       ${cell("Split", chips(split), split.join(" "))}
       ${cell("Status", rig.already_mining ? '<span class="optimal">optimal</span>' : '<span class="switch">mixed/switch</span>', rig.already_mining ? "optimal" : "mixed/switch")}
-      ${cell("$/day", `${live ? fmtMoney(profit) : `<strong>${fmtMoney(profit)}</strong>`} ${live ? '<span class="live">LIVE</span>' : ""}<span class="profit-source muted">${esc(live ? "live" : "estimate")}</span>`, profit, true)}
+      ${cell("$/day", `${live ? fmtMoney(profit) : `<strong>${fmtMoney(profit)}</strong>`} ${live ? '<span class="live">LIVE</span>' : ""}<span class="profit-source muted">${esc(rig.source ?? "–")}</span>`, profit, true)}
       ${cell("Watts", fmtW(rig.rig_watts), rig.rig_watts, true)}
       ${cell("$/day/W", fmtMoney(rig.profit_per_watt, 3), rig.profit_per_watt, true)}
       ${cell("+if switched", gainHtml, gain, true)}</tr>`;
@@ -322,10 +323,217 @@ function paintDashboard(summary) {
     sortableTable(table);
   }
 }
-function renderRigs() { renderPlaceholder("Rigs"); }
-function renderInventory() { renderPlaceholder("Inventory"); }
-function renderRankings() { renderPlaceholder("Rankings"); }
-function renderSettings() { renderPlaceholder("Settings"); }
+const viewRequests = Object.create(null);
+function toggle(id, label, checked = false) {
+  return `<label class="toggle"><input id="${esc(id)}" type="checkbox"${checked ? " checked" : ""}>${esc(label)}</label>`;
+}
+function coinChips(values) {
+  return Array.isArray(values) && values.length ? values.map(value => `<span class="chip">${esc(value)}</span>`).join(" ") : "–";
+}
+function rigStatus(value) {
+  return value == null ? "–" : value === false ? '<span class="warn">○ offline</span>' : '<span class="good">● online</span>';
+}
+function skippedWarning(items = []) {
+  return items.length ? `<aside class="warning-banner">Skipped farms: ${items.map(item => `${esc(item.farm || item.farm_id)} — ${esc(item.reason)}`).join("; ")}</aside>` : "";
+}
+// Column formatters return safe markup; all other values are escaped here.
+function dataTable(id, columns, rows) {
+  if (!rows.length) return '<div class="panel empty-state"><p>No results found.</p></div>';
+  return `<div class="table-wrap"><table id="${esc(id)}"><thead><tr>${columns.map(([key, label, format, number]) => `<th data-sort="${esc(key)}"${number ? ' data-type="number" class="numeric"' : ""}>${esc(label)}</th>`).join("")}</tr></thead><tbody>${rows.map(row => `<tr>${columns.map(([key, label, format, number]) => `<td data-label="${esc(label)}" data-sort-value="${esc(row[key] ?? "")}"${number ? ' class="numeric"' : ""}>${format ? format(row[key]) : esc(row[key] ?? "–")}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
+}
+function bindTables(root) { root.querySelectorAll("table").forEach(table => sortableTable(table)); }
+async function loadDataView(name, path, options, paint) {
+  const request = viewRequests[name] = (viewRequests[name] || 0) + 1;
+  const data = document.getElementById(`${name}-data`);
+  const loading = document.getElementById(`${name}-loading`);
+  const button = document.getElementById(`${name}-refresh`);
+  const banner = document.getElementById(`${name}-error`);
+  const current = () => viewRequests[name] === request && state.view === name && data.isConnected;
+  loading.hidden = false; button.disabled = true; data.setAttribute("aria-busy", "true");
+  try {
+    const payload = await api(path);
+    if (payload.error) throw { error: errorText(payload.error), detail: errorText(payload.detail) };
+    if (!current()) return;
+    state[name === "rigs" ? "hive" : name] = payload;
+    paint(payload); bindTables(data); banner.hidden = true; markUpdated();
+  } catch (error) {
+    if (current()) { banner.textContent = [error.error || error.message, error.detail].filter(Boolean).join(": ") + " · Last data retained, if available."; banner.hidden = false; }
+  } finally {
+    if (current()) { loading.hidden = true; button.disabled = false; data.setAttribute("aria-busy", "false"); }
+  }
+}
+function dataViewShell(name, title, subtitle, controls) {
+  document.getElementById("view").innerHTML = `<header class="view-header"><div><h1>${title}</h1><p>${subtitle}</p></div></header><form id="${name}-controls" class="toolbar">${controls}<button id="${name}-refresh" class="btn primary" type="submit">Refresh</button><span id="${name}-loading" class="loading-state" role="status" hidden><span class="spinner" aria-hidden="true"></span> Loading…</span></form><div id="${name}-error" class="error-banner" role="alert" hidden></div><div id="${name}-data"></div>`;
+  document.getElementById(`${name}-controls`).addEventListener("submit", event => { event.preventDefault(); refreshView(); });
+}
+function persistRigsControls() {
+  const values = {};
+  for (const key of ["cost", "farm", "rig"]) values[key] = document.getElementById(`rigs-${key}`).value;
+  for (const key of ["offline", "no_live_stats"]) values[key] = document.getElementById(`rigs-${key}`).checked;
+  try { localStorage.setItem("minepick.rigs", JSON.stringify(values)); } catch { /* Session-only controls. */ }
+  return values;
+}
+async function renderRigs(options = {}) {
+  if (!document.getElementById("rigs-controls")) {
+    let saved = {};
+    try { saved = JSON.parse(localStorage.getItem("minepick.rigs") || "{}") || {}; } catch { /* Defaults. */ }
+    dataViewShell("rigs", "Rigs", "Per-GPU profitability and live mining stats", `<label class="field">Power cost ($/kWh)<input id="rigs-cost" type="number" step="0.01" placeholder="config default"></label><label class="field">Farm filter<input id="rigs-farm" placeholder="All configured farms"></label><label class="field">Rig regex<input id="rigs-rig" placeholder="All rigs"></label>${toggle("rigs-offline", "Include offline")}${toggle("rigs-no_live_stats", "Skip live stats")}`);
+    for (const key of ["cost", "farm", "rig"]) document.getElementById(`rigs-${key}`).value = typeof saved[key] === "string" ? saved[key] : "";
+    for (const key of ["offline", "no_live_stats"]) document.getElementById(`rigs-${key}`).checked = saved[key] === true;
+    for (const event of ["input", "change"]) document.getElementById("rigs-controls").addEventListener(event, persistRigsControls);
+  }
+  const values = persistRigsControls(), params = new URLSearchParams();
+  for (const key of ["cost", "farm", "rig"]) if (values[key].trim()) params.set(key, values[key].trim());
+  for (const key of ["offline", "no_live_stats"]) if (values[key]) params.set(key, "1");
+  if (options.refresh) params.set("refresh", "1");
+  await loadDataView("rigs", `/api/hive?${params}`, options, payload => {
+    const gpuColumns = [["gpu", "GPU"], ["best_coin", "Best coin"], ["best_profit_day", "Best $/day", fmtMoney, true], ["live_hash", "Live hash", fmtHash, true], ["live_power", "Live power", fmtW, true], ["live_profit_day", "Live $/day", fmtMoney, true]];
+    document.getElementById("rigs-data").innerHTML = `<section class="stats-grid summary-strip">${[["GPUs", fmtNum(payload.gpus_total)], ["Profitable rigs", fmtNum(payload.profitable_rigs)], ["Cost $/kWh", fmtMoney(payload.cost)]].map(([label, value]) => `<article class="stat-card"><h2 class="stat-label">${label}</h2><strong class="stat-value">${value}</strong></article>`).join("")}</section>${payload.unmatched_models?.length ? `<aside class="warning-banner">Unmatched models: ${payload.unmatched_models.map(esc).join(", ")}</aside>` : ""}${skippedWarning(payload.skipped_farms)}<div class="stack">${(payload.rigs || []).map((rig, index) => `<article class="card rig-card"><header class="card-header"><div><h2>${rig.pareto === true ? '<span class="pareto" aria-label="Pareto-efficient"></span> ' : ""}${esc(rig.rig)}</h2><p class="muted">${esc(rig.farm)} · ${rigStatus(rig.status)}</p></div><div class="rig-metrics"><span>${fmtW(rig.rig_watts)}</span><strong>Best ${fmtMoney(rig.rig_best_profit_day)}/day</strong>${rig.has_live_stats ? `<span class="live">LIVE ${fmtMoney(rig.rig_live_profit_day)}/day</span>` : ""}</div></header><p class="rig-coins">Mining ${coinChips(rig.mining_coins)} · Split ${coinChips(Object.entries(rig.coin_split || {}).map(([coin, count]) => `${count}x${coin}`))}</p>${dataTable(`rig-gpus-${index}`, gpuColumns, rig.gpus || [])}</article>`).join("") || '<div class="panel empty-state">No rigs found. Adjust filters and refresh.</div>'}<section><div class="section-header"><h2>GPU models</h2></div>${dataTable("gpu-models", [["model", "Model"], ["count", "Count", fmtNum, true], ["best_coin", "Coin"], ["profit_day_each", "$/day each", fmtMoney, true]], payload.gpu_models || [])}</section></div>`;
+  });
+}
+async function renderInventory(options = {}) {
+  if (!document.getElementById("inventory-controls")) dataViewShell("inventory", "Inventory", "Every GPU across your configured farms", "");
+  await loadDataView("inventory", `/api/inventory${options.refresh ? "?refresh=1" : ""}`, options, payload => {
+    document.getElementById("inventory-data").innerHTML = skippedWarning(payload.skipped_farms) + dataTable("inventory-table", [["farm", "Farm"], ["rig", "Rig"], ["gpu", "GPU"], ["gpu_index", "Idx", fmtNum, true], ["status", "Status", rigStatus], ["mining_coins", "Mining", coinChips], ["live_hash", "Live hash", fmtHash, true], ["live_power", "Live power", fmtW, true]], payload.gpus || []);
+  });
+}
+async function renderRankings(options = {}) {
+  if (document.getElementById("rankings-panels")) {
+    if (options.refresh) await Promise.all(["device", "coin"].filter(kind => document.getElementById(`rank-${kind}-query`).value.trim()).map(kind => runRanking(kind)));
+    return;
+  }
+  document.getElementById("view").innerHTML = `<header class="view-header"><div><h1>Rankings</h1><p>Find the best coin for a device, or explore a coin</p></div></header><div id="rankings-panels" class="grid rankings-grid">${["device", "coin"].map(kind => `<section class="panel"><h2>${kind === "device" ? "Device" : "Coin"} rankings</h2><form id="rank-${kind}-form" class="ranking-form">${kind === "device" ? '<label class="field">Kind<select id="rank-device-kind">' + ["gpu", "cpu", "asic", "fpga", "depin"].map(value => `<option>${value}</option>`).join("") + '</select></label>' : ""}<label class="field">${kind === "device" ? "Device" : "Coin"}<input id="rank-${kind}-query" required aria-describedby="rank-${kind}-error" placeholder="${kind === "device" ? "5090" : "BTC"}"></label><span id="rank-${kind}-error" class="field-error" role="alert" hidden></span><label class="field">Power cost ($/kWh)<input id="rank-${kind}-cost" type="number" step="0.01" placeholder="config default"></label><button id="rank-${kind}-run" class="btn primary" type="submit" disabled>Run</button></form><div id="rank-${kind}-results"></div></section>`).join("")}</div>`;
+  for (const kind of ["device", "coin"]) {
+    document.getElementById(`rank-${kind}-query`).addEventListener("input", event => { document.getElementById(`rank-${kind}-run`).disabled = !event.target.value.trim(); });
+    document.getElementById(`rank-${kind}-form`).addEventListener("submit", event => { event.preventDefault(); runRanking(kind); });
+  }
+}
+async function runRanking(kind) {
+  const form = document.getElementById(`rank-${kind}-form`), input = document.getElementById(`rank-${kind}-query`);
+  const error = document.getElementById(`rank-${kind}-error`), button = document.getElementById(`rank-${kind}-run`);
+  const results = document.getElementById(`rank-${kind}-results`);
+  if (!input.value.trim()) { error.textContent = `Enter a ${kind}.`; error.hidden = false; input.setAttribute("aria-invalid", "true"); return; }
+  const requestKey = `rank-${kind}`, request = viewRequests[requestKey] = (viewRequests[requestKey] || 0) + 1;
+  const current = () => state.view === "rankings" && form.isConnected && viewRequests[requestKey] === request;
+  const params = new URLSearchParams({ [kind]: input.value.trim(), refresh: "1" });
+  if (kind === "device") params.set("kind", document.getElementById("rank-device-kind").value);
+  const cost = document.getElementById(`rank-${kind}-cost`).value;
+  if (cost.trim()) params.set("cost", cost.trim());
+  error.hidden = true; input.removeAttribute("aria-invalid"); button.disabled = true;
+  button.innerHTML = '<span class="spinner" aria-hidden="true"></span> Running…';
+  try {
+    const payload = await api(`/api/rankings/${kind}?${params}`, { inlineValidation: true });
+    if (!current()) return;
+    const rows = payload.rows || [];
+    const columns = kind === "device" ? [["device", "Model"], ["coin", "Coin"], ["yield_day", "Yield/day", value => esc(fmtNum(value, 8)), true], ["revenue_day", "Revenue $/day", fmtMoney, true], ["profit_day", "Profit $/day", fmtMoney, true]] : [...new Set(rows.slice(0, 8).flatMap(row => Object.keys(row)))].map(key => [key, key, /revenue|profit|price/i.test(key) ? fmtMoney : value => esc(value == null ? "–" : String(value)), /revenue|profit|price/i.test(key)]);
+    results.innerHTML = dataTable(`ranking-${kind}-table`, columns, rows); bindTables(results); markUpdated();
+  } catch (failure) {
+    if (current() && failure.status === 400) { error.textContent = [failure.error, failure.detail].filter(Boolean).join(": "); error.hidden = false; input.setAttribute("aria-invalid", "true"); }
+  } finally {
+    if (current()) { button.textContent = "Run"; button.disabled = !input.value.trim(); }
+  }
+}
+const settingsFields = [
+  ["API KEYS", [["HASHRATE_NO_API_KEY", "hashrate.no API key", "secret"], ["HIVEOS_API_KEY", "HiveOS API key", "secret"]]],
+  ["MINING", [["POWER_COST", "Power cost ($/kWh)", "number"], ["FARMS", "Farms", "text", "comma-separated ids/names, empty = all"], ["COINS", "Coins", "text", "comma-separated tickers"]]],
+  ["ADVANCED", [["MODEL_ALIASES", "Model aliases", "textarea", "HiveOSName=hashrate.noModel, ..."], ["OVERRIDES", "Overrides", "textarea", "Device=COIN=hashrate=Watts or Device=COIN=profit"], ["OCTOMINERS", "Octominers", "text", "rig-name regexes, comma-separated"], ["LOCAL_COINS_FILE", "Local coins file", "text", "path"], ["LIVE_STATS", "Live stats", "toggle"], ["OFFLINE", "Include offline", "toggle"]]]
+];
+let settingsSnapshot = "", settingsDirty = false, settingsSaving = false;
+function settingsChanges() {
+  return settingsFields.flatMap(([, fields]) => fields.map(([key, label, type]) => {
+    const input = document.getElementById(`config-${key}`);
+    if (type === "secret") {
+      if (document.getElementById(`clear-${key}`).checked) return { key, clear: true };
+      return input.value === "" ? { key, keep: true } : { key, value: input.value };
+    }
+    return { key, value: type === "toggle" ? (input.checked ? "1" : "0") : input.value };
+  }));
+}
+function updateSettingsDirty() {
+  settingsDirty = JSON.stringify(settingsChanges()) !== settingsSnapshot;
+  document.getElementById("settings-dirty-dot").hidden = !settingsDirty;
+  document.getElementById("settings-dirty-text").textContent = settingsDirty ? "unsaved changes" : "All changes saved";
+}
+function paintSettings(payload) {
+  state.config = payload; settingsDirty = false;
+  const entries = new Map(payload.keys.map(item => [item.key, item]));
+  document.getElementById("view").innerHTML = `<header class="view-header"><div><h1>Settings</h1><p>Configuration for your next data refresh</p></div></header><form id="settings-form" class="stack">${settingsFields.map(([section, fields]) => `<section class="panel settings-section"><h2>${section}</h2><div class="settings-fields">${fields.map(([key, label, type, hint]) => {
+    const item = entries.get(key) || { value: "", exists: false };
+    const inputId = `config-${key}`;
+    const error = `<span id="error-${key}" class="field-error" role="alert" hidden></span>`;
+    if (type === "toggle") return `<div>${toggle(inputId, label, /^(1|true|yes)$/i.test(item.value))}${error}</div>`;
+    if (type === "secret") return `<div class="field"><label for="${inputId}">${label}</label><div class="secret-row"><input id="${inputId}" type="password" autocomplete="new-password" placeholder="${esc(item.exists && item.value ? item.value : "not set")}" aria-describedby="hint-${key} error-${key}"><button class="btn ghost secret-reveal" type="button" data-key="${key}" aria-label="Reveal ${label}" aria-pressed="false">👁</button></div><label class="clear-key"><input id="clear-${key}" type="checkbox"> clear key</label><small id="hint-${key}" class="hint">leave untouched to keep the current key</small>${error}</div>`;
+    return `<div class="field"><label for="${inputId}">${label}</label>${type === "textarea" ? `<textarea id="${inputId}" aria-describedby="hint-${key} error-${key}">${esc(item.value || "")}</textarea>` : `<input id="${inputId}" type="${type}"${type === "number" ? ' step="0.01" min="0" max="1"' : ""} value="${esc(item.value || "")}" aria-describedby="hint-${key} error-${key}">`}<small id="hint-${key}" class="hint">${esc(hint || "Empty = config default")}</small>${error}</div>`;
+  }).join("")}</div></section>`).join("")}<div class="save-bar"><button id="settings-save" class="btn primary" type="submit"><span id="settings-dirty-dot" class="unsaved-dot" hidden aria-hidden="true"></span>Save</button><span id="settings-dirty-text" class="muted" role="status">All changes saved</span><button id="settings-test" class="btn ghost" type="button">Test connections</button><div id="settings-connections" class="connection-results" role="status"></div></div></form><footer class="config-footer muted">Active config: <code>${esc(payload.file)}</code>${payload.is_default ? " · default discovery" : ""}</footer>`;
+  settingsSnapshot = JSON.stringify(settingsChanges());
+  const form = document.getElementById("settings-form");
+  for (const event of ["input", "change"]) form.addEventListener(event, updateSettingsDirty);
+  form.addEventListener("submit", event => { event.preventDefault(); saveSettings(); });
+  document.querySelectorAll(".secret-reveal").forEach(button => button.addEventListener("click", () => {
+    const input = document.getElementById(`config-${button.dataset.key}`), reveal = input.type === "password";
+    input.type = reveal ? "text" : "password"; button.setAttribute("aria-pressed", String(reveal));
+    button.setAttribute("aria-label", `${reveal ? "Hide" : "Reveal"} key`);
+  }));
+  document.getElementById("settings-test").addEventListener("click", testConnections);
+}
+async function renderSettings() {
+  // Never discard in-progress edits on nav Refresh or repeated tab clicks.
+  if (document.getElementById("settings-form") && (settingsDirty || settingsSaving)) return;
+  const request = viewRequests.settings = (viewRequests.settings || 0) + 1;
+  const view = document.getElementById("view");
+  view.innerHTML = '<div id="settings-loading" class="loading-state"><span class="spinner" aria-hidden="true"></span> Loading settings…</div>';
+  try {
+    const payload = await api("/api/config");
+    if (state.view === "settings" && request === viewRequests.settings) paintSettings(payload);
+  } catch (error) {
+    if (state.view === "settings" && request === viewRequests.settings) view.innerHTML = '<div class="error-banner" role="alert">Unable to load settings. Use Refresh to retry.</div>';
+  }
+}
+async function saveSettings() {
+  if (settingsSaving) return;
+  const form = document.getElementById("settings-form"), button = document.getElementById("settings-save");
+  const changes = settingsChanges();
+  form.querySelectorAll(".field-error").forEach(node => { node.hidden = true; node.textContent = ""; });
+  form.querySelectorAll('[aria-invalid="true"]').forEach(node => node.removeAttribute("aria-invalid"));
+  settingsSaving = true;
+  // Prevent edits racing with the submitted snapshot.
+  form.querySelectorAll("input, textarea, button").forEach(node => { node.disabled = true; });
+  button.innerHTML = '<span class="spinner" aria-hidden="true"></span> Saving…';
+  try {
+    const payload = await api("/api/config", { method: "PUT", body: JSON.stringify({ changes }), inlineValidation: true });
+    toast("Saved — applies on next data refresh", "success");
+    state.config = payload;
+    if (state.view === "settings" && form.isConnected) { paintSettings(payload); markUpdated(); }
+  } catch (failure) {
+    if (failure.status === 400) {
+      const message = [failure.error, failure.detail].filter(Boolean).join(": ");
+      const key = settingsFields.flatMap(([, fields]) => fields.map(([key]) => key)).find(key => message.includes(key));
+      if (key && form.isConnected && state.view === "settings") {
+        const fieldError = document.getElementById(`error-${key}`); fieldError.textContent = message; fieldError.hidden = false;
+        document.getElementById(`config-${key}`).setAttribute("aria-invalid", "true");
+      } else toast(message, "error");
+    }
+  } finally {
+    settingsSaving = false;
+    if (form.isConnected) {
+      form.querySelectorAll("input, textarea, button").forEach(node => { node.disabled = false; });
+      button.innerHTML = '<span id="settings-dirty-dot" class="unsaved-dot" hidden aria-hidden="true"></span>Save'; updateSettingsDirty();
+    }
+  }
+}
+async function testConnections() {
+  const button = document.getElementById("settings-test"), output = document.getElementById("settings-connections");
+  const request = viewRequests.connections = (viewRequests.connections || 0) + 1;
+  button.disabled = true; button.innerHTML = '<span class="spinner" aria-hidden="true"></span> Testing…';
+  try {
+    const payload = await api("/api/config/test", { method: "POST" });
+    if (state.view !== "settings" || !output.isConnected || request !== viewRequests.connections) return;
+    output.innerHTML = [["hashrate_no", "hashrate.no"], ["hiveos", "HiveOS"]].map(([key, label]) => `<span class="chip connection-chip ${payload[key]?.ok ? "good" : "bad"}">${label}: ${payload[key]?.ok ? "ok" : esc(payload[key]?.detail || "failed")}</span>`).join(" ");
+  } catch { /* api() displays the structured error; always restore the button. */
+  } finally {
+    if (button.isConnected) { button.disabled = false; button.textContent = "Test connections"; }
+  }
+}
 
 async function router(options = {}) {
   const views = { dashboard: renderDashboard, rigs: renderRigs, inventory: renderInventory, rankings: renderRankings, settings: renderSettings };
@@ -333,6 +541,10 @@ async function router(options = {}) {
   if (!Object.hasOwn(views, route)) {
     route = "dashboard";
     window.history.replaceState(null, "", "#/dashboard");
+  }
+  if (state.view === "settings" && route !== "settings" && settingsDirty) {
+    toast("Unsaved changes — settings were not saved", "warning");
+    settingsDirty = false;
   }
   state.view = route;
   resetRefreshTimer();
