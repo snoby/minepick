@@ -15,6 +15,12 @@ function setStatus(kind, label) {
   dot.setAttribute("title", label);
 }
 
+// Data-driven rendering must use esc() for HTML interpolation or textContent.
+function esc(s) {
+  const entities = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+  return String(s).replace(/[&<>"']/g, char => entities[char]);
+}
+
 function errorText(value) {
   if (typeof value === "string") return value;
   return value == null ? "" : JSON.stringify(value);
@@ -225,6 +231,10 @@ async function refreshView() {
 }
 
 function init() {
+  document.querySelector(".skip-link").addEventListener("click", event => {
+    event.preventDefault();
+    document.getElementById("view").focus();
+  });
   try {
     const saved = localStorage.getItem("minepick.refresh");
     if (refreshIntervals.has(saved)) state.refresh = saved;
@@ -235,6 +245,14 @@ function init() {
     state.refresh = refreshIntervals.has(select.value) ? select.value : "off";
     try { localStorage.setItem("minepick.refresh", state.refresh); } catch { /* Session-only setting. */ }
     resetRefreshTimer();
+  });
+  document.querySelectorAll(".view-tabs a").forEach(link => {
+    link.addEventListener("click", event => {
+      if (link.getAttribute("href") === window.location.hash) {
+        event.preventDefault();
+        router();
+      }
+    });
   });
   document.getElementById("refresh").addEventListener("click", refreshView);
   resetRefreshTimer();
