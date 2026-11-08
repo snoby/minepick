@@ -339,7 +339,7 @@ function skippedWarning(items = []) {
 // Column formatters return safe markup; all other values are escaped here.
 function dataTable(id, columns, rows) {
   if (!rows.length) return '<div class="panel empty-state"><p>No results found.</p></div>';
-  return `<div class="table-wrap"><table id="${esc(id)}"><thead><tr>${columns.map(([key, label, format, number]) => `<th data-sort="${esc(key)}"${number ? ' data-type="number" class="numeric"' : ""}>${esc(label)}</th>`).join("")}</tr></thead><tbody>${rows.map(row => `<tr>${columns.map(([key, label, format, number]) => `<td data-label="${esc(label)}" data-sort-value="${esc(row[key] ?? "")}"${number ? ' class="numeric"' : ""}>${format ? format(row[key]) : esc(row[key] ?? "–")}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
+  return `<div class="table-wrap"><table id="${esc(id)}"><thead><tr>${columns.map(([key, label, format, number]) => `<th scope="col" data-sort="${esc(key)}"${number ? ' data-type="number" class="numeric"' : ""}>${esc(label)}</th>`).join("")}</tr></thead><tbody>${rows.map(row => `<tr>${columns.map(([key, label, format, number]) => `<td data-label="${esc(label)}" data-sort-value="${esc(row[key] ?? "")}"${number ? ' class="numeric"' : ""}>${format ? format(row[key]) : esc(row[key] ?? "–")}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
 }
 function bindTables(root) { root.querySelectorAll("table").forEach(table => sortableTable(table)); }
 async function loadDataView(name, path, options, paint) {
@@ -404,7 +404,7 @@ async function renderRankings(options = {}) {
   }
   document.getElementById("view").innerHTML = `<header class="view-header"><div><h1>Rankings</h1><p>Find the best coin for a device, or explore a coin</p></div></header><div id="rankings-panels" class="grid rankings-grid">${["device", "coin"].map(kind => `<section class="panel"><h2>${kind === "device" ? "Device" : "Coin"} rankings</h2><form id="rank-${kind}-form" class="ranking-form">${kind === "device" ? '<label class="field">Kind<select id="rank-device-kind">' + ["gpu", "cpu", "asic", "fpga", "depin"].map(value => `<option>${value}</option>`).join("") + '</select></label>' : ""}<label class="field">${kind === "device" ? "Device" : "Coin"}<input id="rank-${kind}-query" required aria-describedby="rank-${kind}-error" placeholder="${kind === "device" ? "5090" : "BTC"}"></label><span id="rank-${kind}-error" class="field-error" role="alert" hidden></span><label class="field">Power cost ($/kWh)<input id="rank-${kind}-cost" type="number" step="0.01" placeholder="config default"></label><button id="rank-${kind}-run" class="btn primary" type="submit" disabled>Run</button></form><div id="rank-${kind}-results"></div></section>`).join("")}</div>`;
   for (const kind of ["device", "coin"]) {
-    document.getElementById(`rank-${kind}-query`).addEventListener("input", event => { document.getElementById(`rank-${kind}-run`).disabled = !event.target.value.trim(); });
+    document.getElementById(`rank-${kind}-query`).addEventListener("input", event => { document.getElementById(`rank-${kind}-run`).disabled = document.getElementById(`rank-${kind}-form`).getAttribute("aria-busy") === "true" || !event.target.value.trim(); });
     document.getElementById(`rank-${kind}-form`).addEventListener("submit", event => { event.preventDefault(); runRanking(kind); });
   }
 }
@@ -412,6 +412,7 @@ async function runRanking(kind) {
   const form = document.getElementById(`rank-${kind}-form`), input = document.getElementById(`rank-${kind}-query`);
   const error = document.getElementById(`rank-${kind}-error`), button = document.getElementById(`rank-${kind}-run`);
   const results = document.getElementById(`rank-${kind}-results`);
+  if (form.getAttribute("aria-busy") === "true") return;
   if (!input.value.trim()) { error.textContent = `Enter a ${kind}.`; error.hidden = false; input.setAttribute("aria-invalid", "true"); return; }
   const requestKey = `rank-${kind}`, request = viewRequests[requestKey] = (viewRequests[requestKey] || 0) + 1;
   const current = () => state.view === "rankings" && form.isConnected && viewRequests[requestKey] === request;
@@ -420,6 +421,7 @@ async function runRanking(kind) {
   const cost = document.getElementById(`rank-${kind}-cost`).value;
   if (cost.trim()) params.set("cost", cost.trim());
   error.hidden = true; input.removeAttribute("aria-invalid"); button.disabled = true;
+  form.setAttribute("aria-busy", "true");
   button.innerHTML = '<span class="spinner" aria-hidden="true"></span> Running…';
   try {
     const payload = await api(`/api/rankings/${kind}?${params}`, { inlineValidation: true });
@@ -430,7 +432,8 @@ async function runRanking(kind) {
   } catch (failure) {
     if (current() && failure.status === 400) { error.textContent = [failure.error, failure.detail].filter(Boolean).join(": "); error.hidden = false; input.setAttribute("aria-invalid", "true"); }
   } finally {
-    if (current()) { button.textContent = "Run"; button.disabled = !input.value.trim(); }
+    form.setAttribute("aria-busy", "false");
+    button.textContent = "Run"; button.disabled = !input.value.trim();
   }
 }
 const settingsFields = [
@@ -446,7 +449,8 @@ function settingsChanges() {
       if (document.getElementById(`clear-${key}`).checked) return { key, clear: true };
       return input.value === "" ? { key, keep: true } : { key, value: input.value };
     }
-    return { key, value: type === "toggle" ? (input.checked ? "1" : "0") : input.value };
+    if (type === "toggle") return { key, value: input.checked ? "1" : "0" };
+    return input.value === "" ? { key, clear: true } : { key, value: input.value };
   }));
 }
 function updateSettingsDirty() {
@@ -469,6 +473,20 @@ function paintSettings(payload) {
   const form = document.getElementById("settings-form");
   for (const event of ["input", "change"]) form.addEventListener(event, updateSettingsDirty);
   form.addEventListener("submit", event => { event.preventDefault(); saveSettings(); });
+  for (const [, fields] of settingsFields) for (const [key, , type] of fields) {
+    if (type !== "secret") continue;
+    const input = document.getElementById(`config-${key}`), clear = document.getElementById(`clear-${key}`);
+    clear.addEventListener("change", () => { input.disabled = clear.checked; });
+    const replace = () => {
+      if (settingsSaving) return;
+      clear.checked = false; input.disabled = false; updateSettingsDirty();
+    };
+    for (const event of ["focus", "input"]) input.addEventListener(event, replace);
+    // A disabled input cannot receive focus; clicking its row restores replacement mode.
+    input.parentElement.addEventListener("pointerdown", event => {
+      if (event.target === input && clear.checked && !settingsSaving) { replace(); input.focus(); }
+    });
+  }
   document.querySelectorAll(".secret-reveal").forEach(button => button.addEventListener("click", () => {
     const input = document.getElementById(`config-${button.dataset.key}`), reveal = input.type === "password";
     input.type = reveal ? "text" : "password"; button.setAttribute("aria-pressed", String(reveal));
@@ -517,6 +535,9 @@ async function saveSettings() {
     settingsSaving = false;
     if (form.isConnected) {
       form.querySelectorAll("input, textarea, button").forEach(node => { node.disabled = false; });
+      form.querySelectorAll('.clear-key input').forEach(clear => {
+        document.getElementById(`config-${clear.id.slice("clear-".length)}`).disabled = clear.checked;
+      });
       button.innerHTML = '<span id="settings-dirty-dot" class="unsaved-dot" hidden aria-hidden="true"></span>Save'; updateSettingsDirty();
     }
   }
@@ -528,7 +549,7 @@ async function testConnections() {
   try {
     const payload = await api("/api/config/test", { method: "POST" });
     if (state.view !== "settings" || !output.isConnected || request !== viewRequests.connections) return;
-    output.innerHTML = [["hashrate_no", "hashrate.no"], ["hiveos", "HiveOS"]].map(([key, label]) => `<span class="chip connection-chip ${payload[key]?.ok ? "good" : "bad"}">${label}: ${payload[key]?.ok ? "ok" : esc(payload[key]?.detail || "failed")}</span>`).join(" ");
+    output.innerHTML = [["hashrate_no", "hashrate.no"], ["hiveos", "HiveOS"]].map(([key, label]) => `<span class="chip connection-chip ${payload[key]?.ok ? "good" : "bad"}">${label}: ${payload[key]?.ok ? `ok${payload[key]?.detail ? ` <span class="muted">${esc(payload[key].detail)}</span>` : ""}` : esc(payload[key]?.detail || "failed")}</span>`).join(" ");
   } catch { /* api() displays the structured error; always restore the button. */
   } finally {
     if (button.isConnected) { button.disabled = false; button.textContent = "Test connections"; }

@@ -58,6 +58,7 @@ h3 { font-size: 15px; font-weight: 600; }
 .field { display: grid; gap: 6px; min-width: 0; }
 label, .field-label { color: var(--muted); font-size: 12px; font-weight: 500; }
 input, select, textarea { max-width: 100%; min-height: 38px; padding: 8px 10px; border: 1px solid var(--border2); border-radius: var(--radius-sm); background: var(--bg); color: var(--text); }
+input:disabled, textarea:disabled { opacity: .5; color: var(--muted); cursor: not-allowed; }
 input::placeholder, textarea::placeholder { color: var(--muted); opacity: .8; }
 textarea { width: 100%; min-height: 100px; resize: vertical; }
 input:hover, select:hover, textarea:hover { border-color: var(--muted); }
