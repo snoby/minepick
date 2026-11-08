@@ -1,5 +1,7 @@
 import importlib
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -24,6 +26,12 @@ def test_masked_secrets(store):
     assert store.masked("HASHRATE_NO_API_KEY", "secret-abcd") == "••••abcd"
     assert store.masked("HIVEOS_API_KEY", "12345678") == "••••5678"
     assert store.masked("FARMS", "123") == "123"
+
+
+@pytest.mark.parametrize("key", ["HASHRATE_NO_API_KEY", "HIVEOS_API_KEY"])
+@pytest.mark.parametrize("value", ["abcd", "ab", ""])
+def test_short_secrets_are_fully_masked(store, key, value):
+    assert store.masked(key, value) == "••••"
 
 
 def test_payload_covers_all_keys_without_exposing_secrets(store, env_file):
@@ -83,6 +91,41 @@ def test_replace_in_place_preserves_unknowns_comments_and_blanks(store, env_file
     assert result["POWER_COST"] == "0.2"
 
 
+def test_crlf_round_trip(store, env_file):
+    env_file.write_bytes(b"# cost\r\nPOWER_COST=0.1\r\n\r\nFOO=bar\r\n")
+    assert store.read_raw(env_file) == ["# cost\r\n", "POWER_COST=0.1\r\n", "\r\n", "FOO=bar\r\n"]
+    result = store.apply_changes(env_file, [{"key": "POWER_COST", "value": "0.2"}])
+    assert result == {"POWER_COST": "0.2", "FOO": "bar"}
+    assert env_file.read_bytes() == b"# cost\r\nPOWER_COST=0.2\r\n\r\nFOO=bar\r\n"
+
+
+def test_value_containing_equals_is_preserved(store, env_file):
+    env_file.write_text("HIVEOS_API_KEY=old=token==\n")
+    assert store.read_config(env_file)["HIVEOS_API_KEY"] == "old=token=="
+    result = store.apply_changes(env_file, [{"key": "HIVEOS_API_KEY", "value": "new=token=="}])
+    assert result["HIVEOS_API_KEY"] == "new=token=="
+    assert env_file.read_text() == "HIVEOS_API_KEY=new=token==\n"
+
+
+def test_empty_values_remain_present_until_cleared(store, env_file):
+    env_file.write_text("FARMS=old\nHIVEOS_API_KEY=old\n")
+    result = store.apply_changes(env_file, [{"key": key, "value": ""}
+                                          for key in ("FARMS", "HIVEOS_API_KEY")])
+    assert result == {"FARMS": "", "HIVEOS_API_KEY": ""}
+    assert env_file.read_text() == "FARMS=\nHIVEOS_API_KEY=\n"
+    rows = {item["key"]: item for item in store.config_payload(env_file)["keys"]}
+    for key in ("FARMS", "HIVEOS_API_KEY"):
+        assert rows[key]["value"] == ""
+        assert rows[key]["exists"] is True
+    assert store.apply_changes(env_file, [{"key": "FARMS", "clear": True}]) == {"HIVEOS_API_KEY": ""}
+
+
+def test_duplicate_key_lines_collapse_on_rewrite(store, env_file):
+    env_file.write_text("# farms\nFARMS=old\nFARMS=new\n# end\n")
+    store.apply_changes(env_file, [{"key": "FARMS", "value": "123"}])
+    assert env_file.read_text() == "# farms\nFARMS=123\n# end\n"
+
+
 def test_append_new_key_after_unterminated_line(store, env_file):
     env_file.write_text("# comment")
     store.apply_changes(env_file, [{"key": "FARMS", "value": "123"}])
@@ -139,6 +182,44 @@ def test_atomic_replace_private_mode_no_temp_left(store, env_file, monkeypatch):
     assert len(calls) == 1
     assert env_file.stat().st_mode & 0o777 == 0o600
     assert list(env_file.parent.iterdir()) == [env_file]
+
+
+def test_concurrent_changes_serialize_validation_read_and_write(store, env_file, monkeypatch):
+    env_file.write_text("FARMS=old\nCOINS=old\n")
+    first_read = threading.Event()
+    release_first = threading.Event()
+    second_started = threading.Event()
+    second_validating = threading.Event()
+    original_read = store.read_raw
+
+    def paused_read(path):
+        lines = original_read(path)
+        if not first_read.is_set():
+            first_read.set()
+            assert release_first.wait(5)
+        return lines
+
+    def second_changes():
+        second_validating.set()
+        yield {"key": "COINS", "value": "new"}
+
+    def second_writer():
+        second_started.set()
+        return store.apply_changes(env_file, second_changes())
+
+    monkeypatch.setattr(store, "read_raw", paused_read)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(store.apply_changes, env_file, [{"key": "FARMS", "value": "123"}])
+        try:
+            assert first_read.wait(5)
+            second = pool.submit(second_writer)
+            assert second_started.wait(5)
+            assert not second_validating.wait(0.2)
+        finally:
+            release_first.set()
+        first.result(timeout=5)
+        second.result(timeout=5)
+    assert store.read_config(env_file) == {"FARMS": "123", "COINS": "new"}
 
 
 def test_failed_replace_cleans_temp_file(store, env_file, monkeypatch):
