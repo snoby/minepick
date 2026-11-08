@@ -3,10 +3,39 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>minepick</title>
-  <style>body { background: #0a0d12; color: #e5e9f0; font-family: sans-serif; }</style>
+  <meta name="color-scheme" content="dark">
+  <title>minepick · Dashboard</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
 </head>
 <body>
-  <h1>minepick</h1>
+  <a class="skip-link" href="#view">Skip to content</a>
+  <header class="topbar">
+    <div class="nav-shell">
+      <a class="brand" href="#/dashboard" aria-label="minepick dashboard">⛏ minepick</a>
+      <nav class="view-tabs" aria-label="Main navigation">
+        <a href="#/dashboard">Dashboard</a>
+        <a href="#/rigs">Rigs</a>
+        <a href="#/inventory">Inventory</a>
+        <a href="#/rankings">Rankings</a>
+        <a href="#/settings">Settings</a>
+      </nav>
+      <div class="refresh-controls">
+        <span id="status-dot" class="status-dot" role="status" aria-label="API not checked" title="API not checked"></span>
+        <span id="last-updated" class="last-updated" aria-live="polite">Not updated yet</span>
+        <label class="refresh-label" for="auto-refresh">Auto-refresh</label>
+        <select id="auto-refresh" aria-label="Auto-refresh interval">
+          <option value="off" selected>Off</option>
+          <option value="5">5 min</option>
+          <option value="10">10 min</option>
+          <option value="30">30 min</option>
+        </select>
+        <button id="refresh" class="btn ghost" type="button">Refresh</button>
+      </div>
+    </div>
+  </header>
+  <main id="view" tabindex="-1" aria-label="Current view"></main>
+  <div id="toasts" class="toast-container" aria-live="polite" aria-relevant="additions"></div>
+  <noscript><p class="error-banner">Enable JavaScript to use minepick. All application assets are served locally.</p></noscript>
 </body>
 </html>
