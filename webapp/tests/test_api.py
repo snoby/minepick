@@ -1,14 +1,59 @@
 import sys
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 WEBAPP_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(WEBAPP_DIR))
 
+import config_store
+import server
 from server import app
 
 client = TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def isolated_config(tmp_path, monkeypatch):
+    """Never discover or read a developer's real credentials in API tests."""
+    env = tmp_path / "test.env"
+    env.touch()
+    monkeypatch.setenv("MINEPICK_ENV", str(env))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(config_store, "REPO_DIR", tmp_path)
+    monkeypatch.setattr(server, "REPO_DIR", tmp_path)
+    monkeypatch.chdir(tmp_path)
+    return env
+
+
+def config_keys(payload):
+    return {entry["key"]: entry for entry in payload["keys"]}
+
+
+def test_config_round_trip(isolated_config):
+    response = client.put("/api/config", json={"changes": [
+        {"key": "POWER_COST", "value": "0.1"},
+        {"key": "FARMS", "value": "123"},
+    ]})
+    assert response.status_code == 200
+    assert response.json()["file"] == str(isolated_config)
+    assert config_keys(response.json())["POWER_COST"]["value"] == "0.1"
+    response = client.put("/api/config", json={"changes": [
+        {"key": "POWER_COST", "value": "0.2"},
+        {"key": "FARMS", "keep": True, "clear": True},
+    ]})
+    assert response.status_code == 200
+    assert config_keys(response.json())["FARMS"]["value"] == "123"
+    assert config_store.read_config(isolated_config)["POWER_COST"] == "0.2"
+    response = client.put("/api/config", json={"changes": [
+        {"key": "FARMS", "clear": True},
+    ]})
+    assert response.status_code == 200
+    assert "FARMS" not in config_store.read_config(isolated_config)
+    assert client.get("/api/config").json() == response.json()
+    assert not config_keys(response.json())["FARMS"]["exists"]
+
 
 
 def test_health_ok(tmp_path, monkeypatch):
@@ -39,3 +84,126 @@ def test_index():
     response = client.get("/")
     assert response.status_code == 200
     assert "minepick" in response.text.lower()
+
+
+@pytest.mark.parametrize("change,detail", [
+    ({"key": "UNKNOWN", "value": "x"}, "Unknown config key: UNKNOWN"),
+    ({"key": "POWER_COST", "value": "abc"}, "POWER_COST must be a number in (0, 1]"),
+    ({"key": "COINS"}, "Missing value for COINS"),
+])
+def test_config_validation(change, detail, isolated_config):
+    response = client.put("/api/config", json={"changes": [change]})
+    assert response.status_code == 400
+    assert response.json()["detail"] == detail
+    assert isolated_config.read_text() == ""
+
+
+def test_missing_config_and_first_write(isolated_config):
+    isolated_config.unlink()
+    response = client.get("/api/config")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["file"] is None
+    assert len(body["keys"]) == 11
+    assert all(not entry["exists"] and entry["value"] == "" for entry in body["keys"])
+    assert client.get("/api/health").json()["config_file"] is None
+    response = client.put("/api/config", json={"changes": [
+        {"key": "POWER_COST", "value": "0.15"},
+    ]})
+    assert response.status_code == 200
+    target = isolated_config.parent / ".minepick.env"
+    assert response.json()["file"] == str(target)
+    assert target.stat().st_mode & 0o777 == 0o600
+    assert config_store.read_config(target) == {"POWER_COST": "0.15"}
+    assert client.get("/api/config").json() == response.json()
+
+
+@pytest.mark.parametrize("short", ["x", "abc", "abcd"])
+def test_secret_masking(isolated_config, short):
+    secret = "long-private-hashrate-key-9876"
+    isolated_config.write_text(f"HASHRATE_NO_API_KEY={secret}\nHIVEOS_API_KEY={short}\n")
+    response = client.get("/api/config")
+    assert response.status_code == 200
+    keys = config_keys(response.json())
+    assert keys["HASHRATE_NO_API_KEY"]["value"] == "••••9876"
+    assert keys["HIVEOS_API_KEY"]["value"] == "••••"
+    assert secret not in response.text
+    response = client.put("/api/config", json={"changes": []})
+    assert config_keys(response.json())["HIVEOS_API_KEY"]["value"] == "••••"
+
+
+def test_health_config_file(isolated_config):
+    assert client.get("/api/health").json()["config_file"] == str(isolated_config)
+
+
+def test_connections_unconfigured(isolated_config, monkeypatch):
+    def unexpected_probe(*args, **kwargs):
+        pytest.fail("Unconfigured services must not be probed")
+    monkeypatch.setattr(server, "probe", unexpected_probe, raising=False)
+    response = client.post("/api/config/test")
+    assert response.status_code == 200
+    assert response.json() == {
+        "hashrate_no": {"ok": False, "detail": "not configured"},
+        "hiveos": {"ok": False, "detail": "not configured"},
+    }
+
+
+@pytest.mark.parametrize("code,body,ok", [
+    (200, [], True), (200, {"title": "error", "detail": "bad"}, False),
+    (200, {"title": "not an error"}, True), (401, {}, False),
+])
+def test_connections_status_mapping(isolated_config, monkeypatch, code, body, ok):
+    hashrate_key, hive_key = "hashrate-secret-token", "hive-private-token"
+    isolated_config.write_text(f"HASHRATE_NO_API_KEY={hashrate_key}\nHIVEOS_API_KEY={hive_key}\n")
+    calls = []
+    def fake_probe(url, headers, timeout=15):
+        calls.append((url, headers, timeout))
+        return (200, {}) if "hashrate.no" in url else (code, body)
+    monkeypatch.setattr(server, "probe", fake_probe, raising=False)
+    response = client.post("/api/config/test")
+    assert response.status_code == 200
+    assert response.json() == {
+        "hashrate_no": {"ok": True, "detail": "HTTP 200"},
+        "hiveos": {"ok": ok, "detail": f"HTTP {code}"},
+    }
+    assert calls == [
+        (f"https://hashrate.no/api/v2/coins?apiKey={hashrate_key}", {}, 15),
+        ("https://api2.hiveos.farm/api/v2/farms", {"Authorization": f"Bearer {hive_key}"}, 15),
+    ]
+    assert hashrate_key not in response.text and hive_key not in response.text
+
+
+def test_connections_exception_redacts_and_truncates(isolated_config, monkeypatch):
+    from urllib.parse import quote, quote_plus
+    secret = "private key/+?&value"
+    isolated_config.write_text(f"HASHRATE_NO_API_KEY={secret}\n")
+    def fake_probe(url, headers, timeout=15):
+        raise RuntimeError(f"{url} {secret} {quote(secret, safe='')} {quote_plus(secret)} " + "x" * 300)
+    monkeypatch.setattr(server, "probe", fake_probe, raising=False)
+    response = client.post("/api/config/test")
+    assert response.status_code == 200
+    result = response.json()["hashrate_no"]
+    assert result["ok"] is False
+    assert result["detail"].startswith("RuntimeError: ")
+    assert len(result["detail"]) <= 200
+    for value in (secret, quote(secret, safe=""), quote_plus(secret)):
+        assert value not in result["detail"]
+
+
+def test_probe_uses_urllib(monkeypatch):
+    import io
+    from urllib.error import HTTPError
+    import urllib.request
+    calls = []
+    class Response(io.BytesIO):
+        status = 200
+    def fake_urlopen(request, timeout):
+        calls.append((request.full_url, request.get_header("Authorization"), timeout))
+        return Response(b'{"farms": []}')
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    assert server.probe("https://example.test", {"Authorization": "Bearer test"}) == (200, {"farms": []})
+    assert calls == [("https://example.test", "Bearer test", 15)]
+    def http_error(request, timeout):
+        raise HTTPError(request.full_url, 403, "Forbidden", {}, None)
+    monkeypatch.setattr(urllib.request, "urlopen", http_error)
+    assert server.probe("https://example.test", {})[0] == 403
