@@ -208,3 +208,11 @@ benchmark table.
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+## Web UI
+
+Optional local web UI for fleet profitability, inventory, rankings, and settings.
+From the repo root, run `./webapp/run.sh`, then open http://localhost:8787.
+The backend wraps the CLI; config edits apply on the next uncached run.
+Settings edits real API keys — keep it on localhost unless you add authentication.
+See [webapp/README.md](webapp/README.md) for setup, API, caching, and troubleshooting.
