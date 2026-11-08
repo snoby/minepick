@@ -69,6 +69,15 @@ def test_read_strips_quotes_preserves_raw_comments(store, env_file):
     assert store.parse_value('  "quoted"  ') == "quoted"
 
 
+@pytest.mark.parametrize("prefix", ["", 'POWER_COST=\nPOWER_COST=""\n'])
+def test_read_duplicate_known_key_uses_first_nonempty_value(store, env_file, prefix):
+    env_file.write_text(prefix + "POWER_COST=0.10\n# keep first value\nPOWER_COST=0.20\n")
+    assert store.read_config(env_file)["POWER_COST"] == "0.10"
+    rows = {item["key"]: item for item in store.config_payload(env_file)["keys"]}
+    assert rows["POWER_COST"]["value"] == "0.10"
+    assert rows["POWER_COST"]["exists"] is True
+
+
 def test_discovery_fallback_order(store, tmp_path, monkeypatch):
     home, repo, cwd = (tmp_path / name for name in ("home", "repo", "cwd"))
     for directory in (home, repo, cwd):

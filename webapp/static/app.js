@@ -185,11 +185,6 @@ function sortableTable(table, id = table.id || "default") {
   }
 }
 
-function renderPlaceholder(name) {
-  const view = document.getElementById("view");
-  view.innerHTML = `<header class="view-header"><div><h1>${name}</h1><p>minepick fleet console</p></div></header>
-    <section class="panel empty-state" aria-label="${name} placeholder"><h2>${name} view</h2><p>This view is not connected yet. Data and controls will appear here once the view is implemented.</p></section>`;
-}
 let dashboardRequest = 0;
 let dashboardUpdatedAt = null;
 
@@ -465,7 +460,10 @@ function paintSettings(payload) {
     const item = entries.get(key) || { value: "", exists: false };
     const inputId = `config-${key}`;
     const error = `<span id="error-${key}" class="field-error" role="alert" hidden></span>`;
-    if (type === "toggle") return `<div>${toggle(inputId, label, /^(1|true|yes)$/i.test(item.value))}${error}</div>`;
+    if (type === "toggle") {
+      const checked = item.value ? /^(1|true|yes)$/i.test(item.value) : key === "LIVE_STATS";
+      return `<div>${toggle(inputId, label, checked)}${error}</div>`;
+    }
     if (type === "secret") return `<div class="field"><label for="${inputId}">${label}</label><div class="secret-row"><input id="${inputId}" type="password" autocomplete="new-password" placeholder="${esc(item.exists && item.value ? item.value : "not set")}" aria-describedby="hint-${key} error-${key}"><button class="btn ghost secret-reveal" type="button" data-key="${key}" aria-label="Reveal ${label}" aria-pressed="false">👁</button></div><label class="clear-key"><input id="clear-${key}" type="checkbox"> clear key</label><small id="hint-${key}" class="hint">leave untouched to keep the current key</small>${error}</div>`;
     return `<div class="field"><label for="${inputId}">${label}</label>${type === "textarea" ? `<textarea id="${inputId}" aria-describedby="hint-${key} error-${key}">${esc(item.value || "")}</textarea>` : `<input id="${inputId}" type="${type}"${type === "number" ? ' step="0.01" min="0" max="1"' : ""} value="${esc(item.value || "")}" aria-describedby="hint-${key} error-${key}">`}<small id="hint-${key}" class="hint">${esc(hint || "Empty = config default")}</small>${error}</div>`;
   }).join("")}</div></section>`).join("")}<div class="save-bar"><button id="settings-save" class="btn primary" type="submit"><span id="settings-dirty-dot" class="unsaved-dot" hidden aria-hidden="true"></span>Save</button><span id="settings-dirty-text" class="muted" role="status">All changes saved</span><button id="settings-test" class="btn ghost" type="button">Test connections</button><div id="settings-connections" class="connection-results" role="status"></div></div></form><footer class="config-footer muted">Active config: <code>${esc(payload.file)}</code>${payload.is_default ? " · default discovery" : ""}</footer>`;

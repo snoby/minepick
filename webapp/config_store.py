@@ -40,13 +40,16 @@ def parse_value(v) -> str:
 
 
 def read_config(path) -> dict:
-    """Parse env assignments, with the last definition of each key winning."""
+    """Read known keys with CLI first-nonempty precedence; retain unknown keys."""
     config = {}
     for line in read_raw(path):
         stripped = line.strip()
         if stripped and not stripped.startswith("#") and "=" in stripped:
             key, value = stripped.split("=", 1)
-            config[key.strip()] = parse_value(value)
+            key = key.strip()
+            if key in ENV_KEYS and config.get(key):
+                continue
+            config[key] = parse_value(value)
     return config
 
 
