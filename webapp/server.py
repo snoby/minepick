@@ -66,7 +66,9 @@ def put_config(body: ConfigChanges) -> dict:
 
 def probe(url, headers, timeout=15):
     """Return HTTP status and decoded JSON without exposing response error text."""
-    request = urllib.request.Request(url, headers=headers, method="GET")
+    request = urllib.request.Request(
+        url, headers={"User-Agent": "minepick-web/1.0", **headers}, method="GET"
+    )
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             raw = response.read()

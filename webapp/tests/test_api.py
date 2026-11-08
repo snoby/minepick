@@ -364,6 +364,27 @@ def test_connections_http_error_safe_reason(isolated_config, monkeypatch):
     assert body.closed
 
 
+@pytest.mark.parametrize("headers,expected_ua", [
+    ({}, "minepick-web/1.0"),
+    ({"User-Agent": "custom-client/2.0"}, "custom-client/2.0"),
+    ({"user-agent": "custom-client/3.0"}, "custom-client/3.0"),
+])
+def test_probe_sends_user_agent(monkeypatch, headers, expected_ua):
+    import io
+    import urllib.request
+    class Response(io.BytesIO):
+        status = 200
+    def fake_urlopen(request, timeout):
+        user_agent = request.get_header("User-agent")
+        assert user_agent == expected_ua
+        assert not user_agent.startswith("Python-urllib/")
+        return Response(b'{}')
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    original_headers = headers.copy()
+    assert server.probe("https://example.test", headers) == (200, {})
+    assert headers == original_headers
+
+
 def test_probe_uses_urllib(monkeypatch):
     import io
     from urllib.error import HTTPError
