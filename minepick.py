@@ -900,7 +900,7 @@ def hive_inventory(farm_id=None, online_only=True, no_live_stats=False) -> list:
                     "gpu_index": None, "gpu": None, "cpu": live.get("cpu"),
                     "status": online0, "gpu_status": None,
                     "mining_coins": current_coins.get(wid0) or [],
-                    "rig_power_draw": None,
+                    "rig_power_draw": live.get("power") or None,
                 }
                 if live.get("miner_hash"):
                     row["cpu_hash"] = live["miner_hash"]
@@ -925,6 +925,7 @@ def hive_inventory(farm_id=None, online_only=True, no_live_stats=False) -> list:
             gpu_stats = None
             rig_power = None
             cpu = None
+            cpu_power = None
             miner_hash = None
             if not gpus and w.get("id"):
                 try:
@@ -932,6 +933,7 @@ def hive_inventory(farm_id=None, online_only=True, no_live_stats=False) -> list:
                     gpus = (det.get("gpu_info") or []) if isinstance(det, dict) else []
                     if isinstance(det, dict):
                         cpu = ((det.get("hardware_info") or {}).get("cpu") or {}).get("model")
+                        cpu_power = (det.get("stats") or {}).get("power_draw")
                         miner_hash = (sum((h.get("hash") or 0) for h in
                                           ((det.get("miners_summary") or {}).get("hashrates") or []))
                                       or None)
@@ -970,7 +972,7 @@ def hive_inventory(farm_id=None, online_only=True, no_live_stats=False) -> list:
                        "rig": w.get("name"), "rig_id": w.get("id"),
                        "gpu_index": None, "gpu": None, "cpu": cpu,
                        "status": online, "gpu_status": None,
-                       "mining_coins": coins, "rig_power_draw": None}
+                       "mining_coins": coins, "rig_power_draw": cpu_power or None}
                 if miner_hash:
                     row["cpu_hash"] = miner_hash
                 inventory.append(row)
@@ -1060,6 +1062,31 @@ def rig_actual_profit_day(r) -> float:
     return float(mp) if isinstance(mp, (int, float)) else 0.0
 
 
+CPU_BENCHMARK_HASH_SCALE = 1000  # hashrate.no CPU benchmark hashrates are H/s×1000
+
+
+def cpu_live_profit_day(cpu_hash, coin, yield_rates, cost, watts):
+    """Net $/day for a CPU-only rig from its measured hashrate — same math as
+    the GPU live path (yield-per-hash × hash × price − watts·24·$/kWh/1000).
+    cpu_hash is plain H/s as HiveOS reports it in miners_summary; yield_rates
+    are coins/day per hashrate.no CPU-benchmark hashrate unit, which is
+    H/s×1000 (verified for VRSC: the benchmark file lists EPYC 7773X at
+    145,290,000 ≈ 145.3 kH/s real-world — the same scaled-benchmark situation
+    that needs ×1024 on the GPU side). None when the mined coin has no yield
+    or price data — never guess. CPU boxes report no power sensors
+    (power_draw=0), so watts is usually falsy: revenue-only, and the caller
+    flags cpu_power_known=False so the UI can mark it with '+? power'."""
+    if not cpu_hash or not coin:
+        return None
+    mcu = COIN_ALIASES.get(str(coin).lower(), str(coin).upper())
+    yph = yield_rates.get(mcu)
+    price = coin_price_lookup(mcu)
+    if not (yph and price):
+        return None
+    rev = yph * cpu_hash * CPU_BENCHMARK_HASH_SCALE * price
+    return rev - (watts or 0) * 24 / 1000 * (cost if cost is not None else 0.10)
+
+
 def hive(args):
     inventory, skipped = hive_inventory(args.farm, online_only=not args.offline,
                                        no_live_stats=args.no_live_stats)
@@ -1077,6 +1104,14 @@ def hive(args):
 
     # ONE hashrate.no fetch for all devices, then local matching
     table, per_coin, yield_rates = hr_fetch_all_devices(args.kind, args.cost)
+    # CPU-kind yield table: per-H/s coin yield for CPU-only rigs' live earnings.
+    # Failing here only leaves CPU rigs unpriced — the report still renders.
+    cpu_yield_rates = {}
+    if not args.no_live_stats:
+        try:
+            _cpu_table, _cpu_per_coin, cpu_yield_rates = hr_fetch_all_devices("cpu", args.cost)
+        except RuntimeError:  # HashrateApiError is a RuntimeError; CPU rigs just stay unpriced
+            cpu_yield_rates = {}
 
     # LOCAL COINS (hashrate.no-unknown): merge their yields/prices into the
     # same dicts the rest of the pipeline reads, so live-stat profit, rig
@@ -1118,6 +1153,13 @@ def hive(args):
                 rig["cpu"] = inv["cpu"]
             if inv.get("cpu_hash"):
                 rig["cpu_hash"] = max(rig.get("cpu_hash") or 0, inv["cpu_hash"])
+                mc = (inv.get("mining_coins") or [None])[0]
+                cp = cpu_live_profit_day(inv["cpu_hash"], mc, cpu_yield_rates,
+                                         args.cost, inv.get("rig_power_draw"))
+                if cp is not None:
+                    rig["cpu_live_profit_day"] = max(rig.get("cpu_live_profit_day") or 0.0, cp)
+                    if not inv.get("rig_power_draw"):
+                        rig["cpu_power_known"] = False
             continue
         # live-measured profit for the coin actually being mined (online rigs only)
         live_profit = None
@@ -1217,10 +1259,14 @@ def hive(args):
             if g.get("best_coin"):
                 split[g["best_coin"]] = split.get(g["best_coin"], 0) + 1
         rig["coin_split"] = split
-        # live-measured profit (sum over GPUs with live stats, for the mined coin)
-        rig["rig_live_profit_day"] = sum(g["live_profit_day"] for g in rig["gpus"]
-                                         if isinstance(g.get("live_profit_day"), (int, float)))
-        rig["has_live_stats"] = any(g.get("live_hash") for g in rig["gpus"])
+        # live-measured profit: GPUs with live stats (for the mined coin) plus
+        # CPU-only rigs' measured-hashrate earnings
+        gpu_live = sum(g["live_profit_day"] for g in rig["gpus"]
+                       if isinstance(g.get("live_profit_day"), (int, float)))
+        cpu_live = rig.get("cpu_live_profit_day")
+        rig["rig_live_profit_day"] = gpu_live + (cpu_live or 0.0)
+        rig["has_live_stats"] = (any(g.get("live_hash") for g in rig["gpus"])
+                                 or cpu_live is not None)
         # rig power + efficiency: wall power for octo-style rigs, else the sum of
         # per-GPU readings (only when EVERY GPU reports one — no silent guessing)
         import re as _re2
@@ -1264,6 +1310,7 @@ def hive(args):
                       "cpu": r.get("cpu"),
                       "cpu_hash": r.get("cpu_hash"),
                       "cpu_only": r.get("cpu_only", False),
+                      "cpu_power_known": r.get("cpu_power_known"),
                       "pareto": r.get("pareto"),
                       "best_coin": next((g["best_coin"] for g in r["gpus"] if g["best_coin"]), None),
                       "coin_split": r.get("coin_split") or {},

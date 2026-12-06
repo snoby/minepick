@@ -226,7 +226,7 @@ def test_hive_inventory_includes_cpu_only_workers(monkeypatch):
                     "hardware_info": {"cpu": {"model": "X"}},
                     "miners_summary": {"hashrates": [{"coin": "BTC", "hash": 1000}]}}
         if path == "/farms/1/workers/9":
-            return {"gpu_stats": [], "stats": {"power_draw": 0},
+            return {"gpu_stats": [], "stats": {"power_draw": 150},
                     "hardware_info": {"cpu": {"model": "AMD Ryzen 9 7945HX"}},
                     "miners_summary": {"hashrates": [
                         {"miner": "custom", "algo": "verushash", "coin": "VRSC",
@@ -242,8 +242,28 @@ def test_hive_inventory_includes_cpu_only_workers(monkeypatch):
     assert cpu[0]["cpu"] == "AMD Ryzen 9 7945HX"
     assert cpu[0]["cpu_hash"] == 46872  # H/s straight from miners_summary
     assert cpu[0]["mining_coins"] == ["VRSC"]
+    assert cpu[0]["rig_power_draw"] == 150  # flows into the cost math when present
     gpu = [i for i in inventory if i.get("rig") == "gpu-rig"]
     assert len(gpu) == 1 and gpu[0]["gpu"] == "Test 5090"
+
+
+def test_cpu_live_profit_day_math_and_missing_data(monkeypatch):
+    """CPU earnings use the GPU live-profit math; missing data → None, never guessed."""
+    yield_rates = {"VRSC": 1e-6}  # coins/day per hashrate.no benchmark unit (H/s×1000)
+    monkeypatch.setattr(m, "coin_price_lookup",
+                        lambda coin: 2.0 if coin == "VRSC" else None)
+    # revenue 1e-6 × 1_000_000 H/s × 1000 (benchmark unit) × $2.00 = $2000.00
+    # power 1000 W × 24 h × $0.10/kWh = $2.40
+    with_power = m.cpu_live_profit_day(1_000_000, "VRSC", yield_rates, 0.10, 1000)
+    assert with_power is not None and abs(with_power - 1997.6) < 1e-6
+    # no power sensor (the normal CPU-only case) → revenue-only
+    rev_only = m.cpu_live_profit_day(1_000_000, "VRSC", yield_rates, 0.10, None)
+    assert rev_only is not None and abs(rev_only - 2000.0) < 1e-6
+    # mined coin without a price → None, never a guessed profit
+    assert m.cpu_live_profit_day(1_000_000, "NOPE", yield_rates, 0.10, None) is None
+    # nothing measured → None
+    assert m.cpu_live_profit_day(None, "VRSC", yield_rates, 0.10, None) is None
+    assert m.cpu_live_profit_day(1_000_000, None, yield_rates, 0.10, None) is None
 
 
 def test_hive_inventory_skips_offline_cpu_workers(monkeypatch):
