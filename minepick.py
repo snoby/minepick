@@ -834,8 +834,10 @@ def hive_inventory(farm_id=None, online_only=True, no_live_stats=False) -> list:
             try:
                 wlist = rows(hive_fetch(f"/farms/{fid}/workers", headers, quiet=True))
                 online_map = {w0.get("id"): (w0.get("stats") or {}).get("online") for w0 in wlist}
+                worker_names = {w0.get("id"): w0.get("name") for w0 in wlist}
             except RuntimeError:
                 online_map = {}
+                worker_names = {}
             # live gpu_stats for online rigs (worker detail); cached per worker in this farm loop
             live_map = {}
             if not no_live_stats:
@@ -847,6 +849,13 @@ def hive_inventory(farm_id=None, online_only=True, no_live_stats=False) -> list:
                         live_map[wid0] = {
                             "gpu_stats": (det0.get("gpu_stats") or []) if isinstance(det0, dict) else [],
                             "power": (det0.get("stats") or {}).get("power_draw") if isinstance(det0, dict) else None,
+                            "cpu": (((det0.get("hardware_info") or {}).get("cpu") or {}).get("model")
+                                    if isinstance(det0, dict) else None),
+                            # running miner's total hashrate in H/s (from miners_summary) —
+                            # this is where CPU-only rigs report their live hashrate
+                            "miner_hash": (sum((h.get("hash") or 0) for h in
+                                               ((det0.get("miners_summary") or {}).get("hashrates") or []))
+                                           or None) if isinstance(det0, dict) else None,
                         }
                     except RuntimeError:
                         continue
@@ -875,6 +884,27 @@ def hive_inventory(farm_id=None, online_only=True, no_live_stats=False) -> list:
                     row["live_hash"] = (st.get("hash") or 0) * 1024 if st.get("hash") else None
                     row["live_power"] = st.get("power")
                 inventory.append(row)
+            # CPU-only workers have no rows in /workers/gpus (Verus CPU miners,
+            # iGPU-only boxes, workers whose GPU inventory entry went stale).
+            # Keep them in the fleet view with the coin they are mining.
+            gpu_workers = {g.get("worker", {}).get("id") or g.get("worker_id") for g in gpu_rows}
+            for wid0, online0 in online_map.items():
+                if wid0 is None or wid0 in gpu_workers:
+                    continue
+                if online_only and online0 is False:
+                    continue
+                live = live_map.get(wid0) or {}
+                row = {
+                    "farm_id": fid, "farm": farm.get("name", str(fid)),
+                    "rig": worker_names.get(wid0), "rig_id": wid0,
+                    "gpu_index": None, "gpu": None, "cpu": live.get("cpu"),
+                    "status": online0, "gpu_status": None,
+                    "mining_coins": current_coins.get(wid0) or [],
+                    "rig_power_draw": None,
+                }
+                if live.get("miner_hash"):
+                    row["cpu_hash"] = live["miner_hash"]
+                inventory.append(row)
             continue
         # fallback: worker list + per-worker detail (works for monitor-role farms)
         try:
@@ -894,10 +924,17 @@ def hive_inventory(farm_id=None, online_only=True, no_live_stats=False) -> list:
             gpus = w.get("gpus") or []
             gpu_stats = None
             rig_power = None
+            cpu = None
+            miner_hash = None
             if not gpus and w.get("id"):
                 try:
                     det = hive_fetch(f"/farms/{fid}/workers/{w['id']}", headers, quiet=True)
                     gpus = (det.get("gpu_info") or []) if isinstance(det, dict) else []
+                    if isinstance(det, dict):
+                        cpu = ((det.get("hardware_info") or {}).get("cpu") or {}).get("model")
+                        miner_hash = (sum((h.get("hash") or 0) for h in
+                                          ((det.get("miners_summary") or {}).get("hashrates") or []))
+                                      or None)
                     if online and not no_live_stats:
                         gpu_stats = (det.get("gpu_stats") or []) if isinstance(det, dict) else None
                         rig_power = (det.get("stats") or {}).get("power_draw")
@@ -906,6 +943,7 @@ def hive_inventory(farm_id=None, online_only=True, no_live_stats=False) -> list:
             elif online and not no_live_stats:
                 gpu_stats = w.get("gpu_stats") or None
                 rig_power = wstats.get("power_draw")
+            rows_added = 0
             for i, g in enumerate(gpus or []):
                 if "model" in g or "name" in g:
                     row = {
@@ -925,6 +963,17 @@ def hive_inventory(farm_id=None, online_only=True, no_live_stats=False) -> list:
                             row["live_hash"] = (st.get("hash") or 0) * 1024 if st.get("hash") else None
                             row["live_power"] = st.get("power")
                     inventory.append(row)
+                    rows_added += 1
+            if not rows_added:
+                # CPU-only worker (no usable GPU entries) — keep it visible
+                row = {"farm_id": fid, "farm": farm.get("name", str(fid)),
+                       "rig": w.get("name"), "rig_id": w.get("id"),
+                       "gpu_index": None, "gpu": None, "cpu": cpu,
+                       "status": online, "gpu_status": None,
+                       "mining_coins": coins, "rig_power_draw": None}
+                if miner_hash:
+                    row["cpu_hash"] = miner_hash
+                inventory.append(row)
     return inventory, skipped
 
 
@@ -1019,8 +1068,9 @@ def hive(args):
         inventory = [i for i in inventory if pat.search(i.get("rig") or "")]
 
     if args.inventory_only:
-        json.dump({"mode": "inventory", "count": len(inventory),
-                   "skipped_farms": skipped, "gpus": inventory},
+        gpu_only = [i for i in inventory if i.get("gpu")]
+        json.dump({"mode": "inventory", "count": len(gpu_only),
+                   "skipped_farms": skipped, "gpus": gpu_only},
                   sys.stdout, indent=2)  # inventory stays JSON always
         sys.stdout.write("\n")
         return
@@ -1053,7 +1103,7 @@ def hive(args):
     rigs = {}
     unmatched = set()
     for inv in inventory:
-        best = match_device(inv.get("gpu"), table)
+        best = match_device(inv.get("gpu"), table) if inv.get("gpu") else None
         if best is None and inv.get("gpu"):
             unmatched.add(inv["gpu"])
         key = (inv.get("farm"), inv.get("rig"))
@@ -1061,6 +1111,14 @@ def hive(args):
                                     "status": inv.get("status"), "gpus": [],
                                     "mining_coins": inv.get("mining_coins") or [],
                                     "rig_best_profit_day": 0.0})
+        if not inv.get("gpu"):
+            # CPU-only worker row: no GPU math, but keep the box visible
+            rig["cpu_only"] = True
+            if inv.get("cpu"):
+                rig["cpu"] = inv["cpu"]
+            if inv.get("cpu_hash"):
+                rig["cpu_hash"] = max(rig.get("cpu_hash") or 0, inv["cpu_hash"])
+            continue
         # live-measured profit for the coin actually being mined (online rigs only)
         live_profit = None
         mc = (inv.get("mining_coins") or [None])[0]
@@ -1180,6 +1238,8 @@ def hive(args):
     # per-model rollup
     models = {}
     for inv in inventory:
+        if not inv.get("gpu"):
+            continue  # CPU-only workers are not GPU models
         best = match_device(inv.get("gpu"), table)
         m = models.setdefault(inv.get("gpu") or "unknown",
                               {"model": inv.get("gpu"), "count": 0,
@@ -1192,7 +1252,7 @@ def hive(args):
         summary = {
             "mode": "summary", "cost": args.cost,
             "farms_checked": sorted({r["farm"] for r in rig_rows}),
-            "gpus_total": len(inventory),
+            "gpus_total": sum(1 for i in inventory if i.get("gpu")),
             "profitable_rigs": len(profitable),
             "skipped_farms": skipped,
             "unmatched_models": sorted(unmatched),
@@ -1201,6 +1261,9 @@ def hive(args):
             "fleet_best_profit_day": round(sum(r["rig_best_profit_day"] for r in rig_rows), 2),
             "rigs": [{"farm": r["farm"], "rig": r["rig"],
                       "gpus": len(r["gpus"]),
+                      "cpu": r.get("cpu"),
+                      "cpu_hash": r.get("cpu_hash"),
+                      "cpu_only": r.get("cpu_only", False),
                       "pareto": r.get("pareto"),
                       "best_coin": next((g["best_coin"] for g in r["gpus"] if g["best_coin"]), None),
                       "coin_split": r.get("coin_split") or {},
@@ -1222,7 +1285,8 @@ def hive(args):
                           "gain_month": (round((r["rig_best_profit_day"] - r.get("rig_mining_profit_day", 0.0)) * 30, 2)
                                          if r.get("gain_known", True) else None)}
                          for r in rig_rows
-                         if not r.get("already_mining", False) and r.get("mining_coins")],
+                         if not r.get("already_mining", False)
+                         and not r.get("cpu_only") and r.get("mining_coins")],
         }
         if args.format == "table":
             print_table(summary)
@@ -1231,7 +1295,8 @@ def hive(args):
             sys.stdout.write("\n")
         return
 
-    full = {"mode": "hive", "cost": args.cost, "gpus_total": len(inventory),
+    full = {"mode": "hive", "cost": args.cost,
+            "gpus_total": sum(1 for i in inventory if i.get("gpu")),
             "skipped_farms": skipped,
             "profitable_rigs": len(profitable),
             "unmatched_models": sorted(unmatched),

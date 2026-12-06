@@ -207,6 +207,70 @@ def test_hr_fetch_all_devices_no_coins_no_overrides(fake_api):
     assert table and per_coin is not None
 
 
+def test_hive_inventory_includes_cpu_only_workers(monkeypatch):
+    """Workers without GPUs (Verus CPU miners) still appear in the fleet."""
+    def fake_fetch(path, headers, quiet=False):
+        if path == "/farms":
+            return [{"id": 1, "name": "Farm"}]
+        if path == "/farms/1/workers/gpus":
+            return [{"worker": {"id": 7, "name": "gpu-rig"}, "index": 0,
+                     "model": "Test 5090", "bus_number": 0}]
+        if path == "/farms/1/workers":
+            return [{"id": 7, "name": "gpu-rig", "stats": {"online": True},
+                     "flight_sheet": {"items": [{"coin": "BTC"}]}},
+                    {"id": 9, "name": "cpu-rig", "stats": {"online": True},
+                     "flight_sheet": {"items": [{"coin": "VRSC"}]}}]
+        if path == "/farms/1/workers/7":
+            return {"gpu_stats": [{"bus_number": 0, "hash": 100, "power": 300}],
+                    "stats": {"power_draw": 320},
+                    "hardware_info": {"cpu": {"model": "X"}},
+                    "miners_summary": {"hashrates": [{"coin": "BTC", "hash": 1000}]}}
+        if path == "/farms/1/workers/9":
+            return {"gpu_stats": [], "stats": {"power_draw": 0},
+                    "hardware_info": {"cpu": {"model": "AMD Ryzen 9 7945HX"}},
+                    "miners_summary": {"hashrates": [
+                        {"miner": "custom", "algo": "verushash", "coin": "VRSC",
+                         "hash": 46872}]}}
+        raise AssertionError(f"unexpected fetch {path}")
+    monkeypatch.setenv("HIVEOS_API_KEY", "fake")
+    monkeypatch.setattr(m, "hive_fetch", fake_fetch)
+    inventory, skipped = m.hive_inventory(1, online_only=True, no_live_stats=False)
+    assert skipped == []
+    cpu = [i for i in inventory if i.get("rig") == "cpu-rig"]
+    assert len(cpu) == 1
+    assert cpu[0]["gpu"] is None
+    assert cpu[0]["cpu"] == "AMD Ryzen 9 7945HX"
+    assert cpu[0]["cpu_hash"] == 46872  # H/s straight from miners_summary
+    assert cpu[0]["mining_coins"] == ["VRSC"]
+    gpu = [i for i in inventory if i.get("rig") == "gpu-rig"]
+    assert len(gpu) == 1 and gpu[0]["gpu"] == "Test 5090"
+
+
+def test_hive_inventory_skips_offline_cpu_workers(monkeypatch):
+    """online_only (default) keeps offline CPU boxes out of the fleet view."""
+    def fake_fetch(path, headers, quiet=False):
+        if path == "/farms":
+            return [{"id": 1, "name": "Farm"}]
+        if path == "/farms/1/workers/gpus":
+            return []
+        if path == "/farms/1/workers":
+            return [{"id": 9, "name": "cpu-rig", "stats": {"online": False},
+                     "flight_sheet": {"items": [{"coin": "VRSC"}]}}]
+        if path == "/farms/1/workers/9":
+            return {"gpu_info": [],
+                    "hardware_info": {"cpu": {"model": "AMD Ryzen 9 7950X"}},
+                    "miners_summary": {"hashrates": [
+                        {"miner": "custom", "algo": "verushash", "coin": "VRSC",
+                         "hash": 55000}]}}
+        raise AssertionError(f"unexpected fetch {path}")
+    monkeypatch.setenv("HIVEOS_API_KEY", "fake")
+    monkeypatch.setattr(m, "hive_fetch", fake_fetch)
+    inventory, _ = m.hive_inventory(1, online_only=True, no_live_stats=True)
+    assert [i for i in inventory if i.get("rig") == "cpu-rig"] == []
+    inventory, _ = m.hive_inventory(1, online_only=False, no_live_stats=True)
+    assert [i for i in inventory if i.get("rig") == "cpu-rig"]
+
+
 def test_coins_list_single_call(fake_api, monkeypatch):
     """Unfiltered /coins should be fetched once; prices come from the list."""
     m._all_coins_payload = None
