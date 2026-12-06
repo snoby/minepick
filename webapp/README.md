@@ -30,6 +30,7 @@ The web UI itself is served at `GET /`.
 | GET | `/api/config` | Active file and all known config keys; secrets masked |
 | PUT | `/api/config` | Save `{"changes":[{"key":"POWER_COST","value":"0.10"}]}`; returns updated config |
 | POST | `/api/config/test` | Test hashrate.no and HiveOS connections; per-service `ok` and `detail` |
+| GET | `/api/farms` | Farm choices for filter dropdowns: HiveOS farms, or configured `FARMS` names when the key cannot list farms |
 | GET | `/api/summary` | CLI summary JSON; optional `cost`, `farm`, `rig`, `offline=1`, `no_live_stats=1`, `refresh=1` |
 | GET | `/api/hive` | Full HiveOS profitability JSON; same parameters as summary |
 | GET | `/api/inventory` | Inventory JSON; optional `refresh=1` |

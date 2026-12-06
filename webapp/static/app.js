@@ -2,6 +2,7 @@
 
 const state = {
   config: null, summary: null, hive: null, inventory: null, rankings: null,
+  farms: null,
   view: "dashboard", updatedAt: null, refresh: "off", refreshTimer: null,
   refreshing: false, sortState: Object.create(null)
 };
@@ -188,6 +189,43 @@ function sortableTable(table, id = table.id || "default") {
 let dashboardRequest = 0;
 let dashboardUpdatedAt = null;
 
+// Farm filter choices come from the API once per session; manual refresh refetches.
+async function farmChoices(refresh = false) {
+  if (state.farms === null || refresh) {
+    try {
+      const payload = await api("/api/farms", { inlineValidation: true });
+      state.farms = Array.isArray(payload.farms) ? payload.farms : [];
+    } catch {
+      if (!Array.isArray(state.farms)) state.farms = [];
+    }
+  }
+  return state.farms;
+}
+
+// Rebuild a farm <select>, keeping the current or saved (id, name, or legacy
+// free-text) value selectable so old localStorage filters keep working.
+async function fillFarmSelect(selectId, savedValue = "", refresh = false) {
+  const select = document.getElementById(selectId);
+  if (!select) return;
+  const farms = await farmChoices(refresh);
+  const previous = select.value;
+  select.innerHTML = ['<option value="">All configured farms</option>']
+    .concat(farms.map(farm => `<option value="${esc(String(farm.id ?? farm.name))}">${esc(farm.name || farm.id)}</option>`))
+    .join("");
+  const wanted = savedValue || previous;
+  if (wanted) {
+    const match = [...select.options].find(option => option.value === wanted || option.textContent === wanted);
+    if (match) select.value = match.value;
+    else {
+      const legacy = document.createElement("option");
+      legacy.value = wanted;
+      legacy.textContent = `${wanted} (saved filter)`;
+      select.append(legacy);
+      select.value = wanted;
+    }
+  }
+}
+
 async function renderDashboard(options = {}) {
   const request = ++dashboardRequest;
   const view = document.getElementById("view");
@@ -198,7 +236,7 @@ async function renderDashboard(options = {}) {
     view.innerHTML = `<header class="view-header"><div><h1>Dashboard</h1><p>Fleet profitability and switch opportunities</p></div></header>
       <form id="dashboard-controls" class="toolbar">
         <label class="field">Power cost ($/kWh)<input id="dash-cost" name="cost" type="number" step="0.01" placeholder="config default"></label>
-        <label class="field">Farm filter<input id="dash-farm" name="farm" type="text" placeholder="All configured farms"></label>
+        <label class="field">Farm filter<select id="dash-farm" name="farm"></select></label>
         <label class="field">Rig regex<input id="dash-rig" name="rig" type="text" placeholder="All rigs"></label>
         <label class="toggle"><input id="dash-offline" name="offline" type="checkbox">Include offline</label>
         <button id="dash-refresh" type="submit" class="btn primary">Refresh</button>
@@ -206,7 +244,7 @@ async function renderDashboard(options = {}) {
       </form>
       <div id="dashboard-error" class="error-banner" role="alert" hidden></div>
       <div id="dashboard-data"></div>`;
-    for (const key of ["cost", "farm", "rig"]) document.getElementById(`dash-${key}`).value = typeof saved[key] === "string" ? saved[key] : "";
+    for (const key of ["cost", "rig"]) document.getElementById(`dash-${key}`).value = typeof saved[key] === "string" ? saved[key] : "";
     document.getElementById("dash-offline").checked = saved.offline === true;
     const form = document.getElementById("dashboard-controls");
     form.addEventListener("input", persistDashboardControls);
@@ -214,6 +252,7 @@ async function renderDashboard(options = {}) {
     form.addEventListener("submit", event => { event.preventDefault(); refreshView(); });
     if (state.summary) paintDashboard(state.summary);
   }
+  await fillFarmSelect("dash-farm", typeof saved.farm === "string" ? saved.farm : "", options.refresh);
   const controls = persistDashboardControls();
   const params = new URLSearchParams();
   for (const key of ["cost", "farm", "rig"]) if (controls[key].trim()) params.set(key, controls[key].trim());
@@ -369,14 +408,15 @@ function persistRigsControls() {
   return values;
 }
 async function renderRigs(options = {}) {
+  let saved = {};
+  try { saved = JSON.parse(localStorage.getItem("minepick.rigs") || "{}") || {}; } catch { /* Defaults. */ }
   if (!document.getElementById("rigs-controls")) {
-    let saved = {};
-    try { saved = JSON.parse(localStorage.getItem("minepick.rigs") || "{}") || {}; } catch { /* Defaults. */ }
-    dataViewShell("rigs", "Rigs", "Per-GPU profitability and live mining stats", `<label class="field">Power cost ($/kWh)<input id="rigs-cost" type="number" step="0.01" placeholder="config default"></label><label class="field">Farm filter<input id="rigs-farm" placeholder="All configured farms"></label><label class="field">Rig regex<input id="rigs-rig" placeholder="All rigs"></label>${toggle("rigs-offline", "Include offline")}${toggle("rigs-no_live_stats", "Skip live stats")}`);
-    for (const key of ["cost", "farm", "rig"]) document.getElementById(`rigs-${key}`).value = typeof saved[key] === "string" ? saved[key] : "";
+    dataViewShell("rigs", "Rigs", "Per-GPU profitability and live mining stats", `<label class="field">Power cost ($/kWh)<input id="rigs-cost" type="number" step="0.01" placeholder="config default"></label><label class="field">Farm filter<select id="rigs-farm"></select></label><label class="field">Rig regex<input id="rigs-rig" placeholder="All rigs"></label>${toggle("rigs-offline", "Include offline")}${toggle("rigs-no_live_stats", "Skip live stats")}`);
+    for (const key of ["cost", "rig"]) document.getElementById(`rigs-${key}`).value = typeof saved[key] === "string" ? saved[key] : "";
     for (const key of ["offline", "no_live_stats"]) document.getElementById(`rigs-${key}`).checked = saved[key] === true;
     for (const event of ["input", "change"]) document.getElementById("rigs-controls").addEventListener(event, persistRigsControls);
   }
+  await fillFarmSelect("rigs-farm", typeof saved.farm === "string" ? saved.farm : "", options.refresh);
   const values = persistRigsControls(), params = new URLSearchParams();
   for (const key of ["cost", "farm", "rig"]) if (values[key].trim()) params.set(key, values[key].trim());
   for (const key of ["offline", "no_live_stats"]) if (values[key]) params.set(key, "1");

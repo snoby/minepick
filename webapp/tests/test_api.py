@@ -402,3 +402,79 @@ def test_probe_uses_urllib(monkeypatch):
         raise HTTPError(request.full_url, 403, "Forbidden", {}, None)
     monkeypatch.setattr(urllib.request, "urlopen", http_error)
     assert server.probe("https://example.test", {})[0] == 403
+
+
+def test_farms_endpoint_lists_hiveos_farms(isolated_config, monkeypatch):
+    hive_key = "hive-private-token"
+    isolated_config.write_text(f"HIVEOS_API_KEY={hive_key}\nFARMS=OctoOnly\n")
+    calls = []
+    def fake_probe(url, headers, timeout=15):
+        calls.append((url, headers))
+        return 200, {"data": [
+            {"id": 2, "name": "GPU Datacenter"},
+            {"id": 1, "name": "OctoOnly"},
+            {"id": 3},  # id-only farm falls back to the id as its name
+        ]}
+    monkeypatch.setattr(server, "probe", fake_probe)
+    response = client.get("/api/farms")
+    assert response.status_code == 200
+    assert response.json() == {
+        "source": "hiveos",
+        "farms": [{"id": 3, "name": "3"}, {"id": 2, "name": "GPU Datacenter"}, {"id": 1, "name": "OctoOnly"}],
+        "configured": ["OctoOnly"],
+    }
+    assert calls == [(f"{server.HIVEOS_URL}/farms", {"Authorization": f"Bearer {hive_key}"})]
+    assert hive_key not in response.text
+
+
+def test_farms_endpoint_unconfigured(isolated_config, monkeypatch):
+    def unexpected_probe(*args, **kwargs):
+        pytest.fail("Without a HiveOS key the farm list must come from config")
+    monkeypatch.setattr(server, "probe", unexpected_probe)
+    response = client.get("/api/farms")
+    assert response.status_code == 200
+    assert response.json() == {"source": "config", "farms": [], "configured": []}
+
+
+def test_farms_endpoint_falls_back_to_config_names(isolated_config, monkeypatch):
+    isolated_config.write_text("FARMS=OctoOnly, 12345 ,GPU Datacenter\n")
+    def unexpected_probe(*args, **kwargs):
+        pytest.fail("Without a HiveOS key the farm list must come from config")
+    monkeypatch.setattr(server, "probe", unexpected_probe)
+    response = client.get("/api/farms")
+    assert response.status_code == 200
+    assert response.json() == {
+        "source": "config",
+        "farms": [{"id": None, "name": "OctoOnly"}, {"id": None, "name": "12345"},
+                  {"id": None, "name": "GPU Datacenter"}],
+        "configured": ["OctoOnly", "12345", "GPU Datacenter"],
+    }
+
+
+@pytest.mark.parametrize("code,body", [
+    (403, None),  # farm-scoped key: /farms is forbidden
+    (200, None),
+    (200, server._NON_JSON),
+    (200, {"data": "garbage"}),
+    (200, []),
+])
+def test_farms_endpoint_falls_back_on_hiveos_failure(isolated_config, monkeypatch, code, body):
+    isolated_config.write_text("HIVEOS_API_KEY=hive-private-token\nFARMS=OctoOnly\n")
+    monkeypatch.setattr(server, "probe", lambda *args, **kwargs: (code, body))
+    response = client.get("/api/farms")
+    assert response.status_code == 200
+    assert response.json() == {
+        "source": "config",
+        "farms": [{"id": None, "name": "OctoOnly"}],
+        "configured": ["OctoOnly"],
+    }
+
+
+def test_farms_endpoint_skips_malformed_rows(isolated_config, monkeypatch):
+    isolated_config.write_text("HIVEOS_API_KEY=hive-private-token\n")
+    monkeypatch.setattr(server, "probe", lambda *args, **kwargs:
+                        (200, {"data": ["junk", {"name": "  "}, {"id": 7, "name": "  Solo  "}]}))
+    response = client.get("/api/farms")
+    assert response.status_code == 200
+    assert response.json()["source"] == "hiveos"
+    assert response.json()["farms"] == [{"id": 7, "name": "Solo"}]

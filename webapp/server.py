@@ -20,6 +20,7 @@ import mine_runner
 REPO_DIR = Path(__file__).resolve().parent.parent
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 _NON_JSON = object()
+HIVEOS_URL = "https://api2.hiveos.farm/api/v2"
 
 app = FastAPI(title="minepick web")
 
@@ -90,8 +91,8 @@ def test_connections() -> dict:
     hiveos_key = config.get("HIVEOS_API_KEY", "")
     services = (
         ("hashrate_no", hashrate_key,
-         "https://hashrate.no/api/v2/coins?" + urllib.parse.urlencode({"apiKey": hashrate_key}), {}),
-        ("hiveos", hiveos_key, "https://api2.hiveos.farm/api/v2/farms",
+         f"https://hashrate.no/api/v2/coins?{urllib.parse.urlencode({'apiKey': hashrate_key})}", {}),
+        ("hiveos", hiveos_key, f"{HIVEOS_URL}/farms",
          {"Authorization": f"Bearer {hiveos_key}"}),
     )
     results = {}
@@ -134,6 +135,41 @@ def test_connections() -> dict:
             detail = type(exc).__name__
         results[service] = {"ok": ok, "detail": detail}
     return results
+
+
+@app.get("/api/farms")
+def list_farms() -> dict:
+    """Farm choices for filter dropdowns: HiveOS farms, else configured FARMS names."""
+    config = config_store.read_config(config_store.discover_env_file())
+    configured = [name.strip() for name in config.get("FARMS", "").split(",") if name.strip()]
+    key = config.get("HIVEOS_API_KEY", "")
+    if key:
+        code, body = probe(f"{HIVEOS_URL}/farms", {"Authorization": f"Bearer {key}"})
+        farms = farm_choices(body)
+        if code == 200 and body is not _NON_JSON and farms:
+            return {"source": "hiveos", "farms": farms, "configured": configured}
+    return {"source": "config",
+            "farms": [{"id": None, "name": name} for name in configured],
+            "configured": configured}
+
+
+def farm_choices(body) -> list[dict]:
+    """Extract {id, name} pairs from a HiveOS /farms payload; [] when unusable."""
+    if isinstance(body, dict):
+        body = body.get("data") or body.get("results") or []
+    if not isinstance(body, list):
+        return []
+    choices = []
+    for item in body:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        farm_id = item.get("id")
+        if farm_id is None and not name:
+            continue
+        choices.append({"id": farm_id, "name": name or str(farm_id)})
+    choices.sort(key=lambda choice: choice["name"].lower())
+    return choices
 
 
 @app.get("/api/summary")
