@@ -347,7 +347,7 @@ function paintDashboard(summary) {
       <article class="stat-card"><h2 class="stat-label">Fleet GPUs</h2><strong class="stat-value">${esc(fmtNum(summary.gpus_total))}</strong>${unmatched.length ? `<span class="chip unmatched-chip" title="${esc(unmatched.join(", "))}">${esc(unmatched.length)} unmatched models</span>` : '<p class="stat-detail">All models matched</p>'}</article>
     </section>
     ${switches.length ? `<aside id="dashboard-switches" class="opportunity-banner">Switching could add ${signedMoney(gains)}/day${missing ? " (+? on rigs with missing coin data)" : ""}</aside>` : ""}
-    ${(summary.skipped_farms || []).length ? `<aside class="warning-banner">Skipped farms: ${summary.skipped_farms.map(item => `${esc(item.farm || item.farm_id)} — ${esc(item.reason)}`).join("; ")}</aside>` : ""}
+    ${skippedWarning(summary.skipped_farms, (summary.rigs || []).length === 0)}
     <section aria-label="Fleet rigs"><div class="section-header"><h2>Rigs</h2><span class="muted">${esc(rigs.length)} rigs</span></div>
       ${rigs.length ? `<div class="table-wrap"><table id="dashboard-rigs" class="rigs-table"><thead><tr>${columns.map(([key, label, number]) => `<th scope="col" data-sort="${key}"${number ? ' data-type="number" class="numeric"' : ""}>${esc(label)}</th>`).join("")}</tr></thead><tbody>${rows}</tbody></table></div>` : '<div class="panel empty-state"><h3>No rigs found</h3><p>Adjust the farm or rig filters, or include offline rigs, then refresh.</p></div>'}
     </section>`;
@@ -367,8 +367,12 @@ function coinChips(values) {
 function rigStatus(value) {
   return value == null ? "–" : value === false ? '<span class="warn">○ offline</span>' : '<span class="good">● online</span>';
 }
-function skippedWarning(items = []) {
-  return items.length ? `<aside class="warning-banner">Skipped farms: ${items.map(item => `${esc(item.farm || item.farm_id)} — ${esc(item.reason)}`).join("; ")}</aside>` : "";
+function skippedWarning(items = [], noneLeft = false) {
+  if (!items.length) return "";
+  const list = items.map(item => `${esc(item.farm || item.farm_id)} — ${esc(item.reason)}`).join("; ");
+  return noneLeft
+    ? `<aside class="error-banner" role="alert">No rigs matched — skipped: ${list}. Farm filters take a farm id (the number behind a dropdown entry) or a farm name; a worker autocreate hash matches nothing. Check the Farm filter dropdown and Settings → Farms.</aside>`
+    : `<aside class="warning-banner">Skipped farms: ${list}</aside>`;
 }
 // Column formatters return safe markup; all other values are escaped here.
 function dataTable(id, columns, rows) {
@@ -423,13 +427,13 @@ async function renderRigs(options = {}) {
   if (options.refresh) params.set("refresh", "1");
   await loadDataView("rigs", `/api/hive?${params}`, options, payload => {
     const gpuColumns = [["gpu", "GPU"], ["best_coin", "Best coin"], ["best_profit_day", "Best $/day", fmtMoney, true], ["live_hash", "Live hash", fmtHash, true], ["live_power", "Live power", fmtW, true], ["live_profit_day", "Live $/day", fmtMoney, true]];
-    document.getElementById("rigs-data").innerHTML = `<section class="stats-grid summary-strip">${[["GPUs", fmtNum(payload.gpus_total)], ["Profitable rigs", fmtNum(payload.profitable_rigs)], ["Cost $/kWh", fmtMoney(payload.cost)]].map(([label, value]) => `<article class="stat-card"><h2 class="stat-label">${label}</h2><strong class="stat-value">${value}</strong></article>`).join("")}</section>${payload.unmatched_models?.length ? `<aside class="warning-banner">Unmatched models: ${payload.unmatched_models.map(esc).join(", ")}</aside>` : ""}${skippedWarning(payload.skipped_farms)}<div class="stack">${(payload.rigs || []).map((rig, index) => `<article class="card rig-card"><header class="card-header"><div><h2>${rig.pareto === true ? '<span class="pareto" aria-label="Pareto-efficient"></span> ' : ""}${esc(rig.rig)}</h2><p class="muted">${esc(rig.farm)} · ${rigStatus(rig.status)}</p></div><div class="rig-metrics"><span>${fmtW(rig.rig_watts)}</span><strong>Best ${fmtMoney(rig.rig_best_profit_day)}/day</strong>${rig.has_live_stats ? `<span class="live">LIVE ${fmtMoney(rig.rig_live_profit_day)}/day</span>` : ""}</div></header><p class="rig-coins">Mining ${coinChips(rig.mining_coins)} · Split ${coinChips(Object.entries(rig.coin_split || {}).map(([coin, count]) => `${count}x${coin}`))}</p>${dataTable(`rig-gpus-${index}`, gpuColumns, rig.gpus || [])}</article>`).join("") || '<div class="panel empty-state">No rigs found. Adjust filters and refresh.</div>'}<section><div class="section-header"><h2>GPU models</h2></div>${dataTable("gpu-models", [["model", "Model"], ["count", "Count", fmtNum, true], ["best_coin", "Coin"], ["profit_day_each", "$/day each", fmtMoney, true]], payload.gpu_models || [])}</section></div>`;
+    document.getElementById("rigs-data").innerHTML = `<section class="stats-grid summary-strip">${[["GPUs", fmtNum(payload.gpus_total)], ["Profitable rigs", fmtNum(payload.profitable_rigs)], ["Cost $/kWh", fmtMoney(payload.cost)]].map(([label, value]) => `<article class="stat-card"><h2 class="stat-label">${label}</h2><strong class="stat-value">${value}</strong></article>`).join("")}</section>${payload.unmatched_models?.length ? `<aside class="warning-banner">Unmatched models: ${payload.unmatched_models.map(esc).join(", ")}</aside>` : ""}${skippedWarning(payload.skipped_farms, !(payload.rigs || []).length)}<div class="stack">${(payload.rigs || []).map((rig, index) => `<article class="card rig-card"><header class="card-header"><div><h2>${rig.pareto === true ? '<span class="pareto" aria-label="Pareto-efficient"></span> ' : ""}${esc(rig.rig)}</h2><p class="muted">${esc(rig.farm)} · ${rigStatus(rig.status)}</p></div><div class="rig-metrics"><span>${fmtW(rig.rig_watts)}</span><strong>Best ${fmtMoney(rig.rig_best_profit_day)}/day</strong>${rig.has_live_stats ? `<span class="live">LIVE ${fmtMoney(rig.rig_live_profit_day)}/day</span>` : ""}</div></header><p class="rig-coins">Mining ${coinChips(rig.mining_coins)} · Split ${coinChips(Object.entries(rig.coin_split || {}).map(([coin, count]) => `${count}x${coin}`))}</p>${dataTable(`rig-gpus-${index}`, gpuColumns, rig.gpus || [])}</article>`).join("") || '<div class="panel empty-state">No rigs found. Adjust filters and refresh.</div>'}<section><div class="section-header"><h2>GPU models</h2></div>${dataTable("gpu-models", [["model", "Model"], ["count", "Count", fmtNum, true], ["best_coin", "Coin"], ["profit_day_each", "$/day each", fmtMoney, true]], payload.gpu_models || [])}</section></div>`;
   });
 }
 async function renderInventory(options = {}) {
   if (!document.getElementById("inventory-controls")) dataViewShell("inventory", "Inventory", "Every GPU across your configured farms", "");
   await loadDataView("inventory", `/api/inventory${options.refresh ? "?refresh=1" : ""}`, options, payload => {
-    document.getElementById("inventory-data").innerHTML = skippedWarning(payload.skipped_farms) + dataTable("inventory-table", [["farm", "Farm"], ["rig", "Rig"], ["gpu", "GPU"], ["gpu_index", "Idx", fmtNum, true], ["status", "Status", rigStatus], ["mining_coins", "Mining", coinChips], ["live_hash", "Live hash", fmtHash, true], ["live_power", "Live power", fmtW, true]], payload.gpus || []);
+    document.getElementById("inventory-data").innerHTML = skippedWarning(payload.skipped_farms, !(payload.gpus || []).length) + dataTable("inventory-table", [["farm", "Farm"], ["rig", "Rig"], ["gpu", "GPU"], ["gpu_index", "Idx", fmtNum, true], ["status", "Status", rigStatus], ["mining_coins", "Mining", coinChips], ["live_hash", "Live hash", fmtHash, true], ["live_power", "Live power", fmtW, true]], payload.gpus || []);
   });
 }
 async function renderRankings(options = {}) {
@@ -473,7 +477,7 @@ async function runRanking(kind) {
 }
 const settingsFields = [
   ["API KEYS", [["HASHRATE_NO_API_KEY", "hashrate.no API key", "secret"], ["HIVEOS_API_KEY", "HiveOS API key", "secret"]]],
-  ["MINING", [["POWER_COST", "Power cost ($/kWh)", "number"], ["FARMS", "Farms", "text", "comma-separated ids/names, empty = all"], ["COINS", "Coins", "text", "comma-separated tickers"]]],
+  ["MINING", [["POWER_COST", "Power cost ($/kWh)", "number"], ["FARMS", "Farms", "text", "farm ids or names (same values as the Farm filter dropdown), empty = all"], ["COINS", "Coins", "text", "comma-separated tickers"]]],
   ["ADVANCED", [["MODEL_ALIASES", "Model aliases", "textarea", "HiveOSName=hashrate.noModel, ..."], ["OVERRIDES", "Overrides", "textarea", "Device=COIN=hashrate=Watts or Device=COIN=profit"], ["OCTOMINERS", "Octominers", "text", "rig-name regexes, comma-separated"], ["LOCAL_COINS_FILE", "Local coins file", "text", "path"], ["LIVE_STATS", "Live stats", "toggle"], ["OFFLINE", "Include offline", "toggle"]]]
 ];
 let settingsSnapshot = "", settingsDirty = false, settingsSaving = false;
