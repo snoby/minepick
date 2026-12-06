@@ -1000,6 +1000,17 @@ def mark_pareto(rig_rows):
         a["pareto"] = not dominated
 
 
+def rig_actual_profit_day(r) -> float:
+    """What a rig actually earns per day: live-measured profit when HiveOS
+    stats exist, else the estimator's profit for the coin it is mining,
+    else 0. Never substitutes best-coin potential — a rig off its best coin
+    earns what it mines, not what it could."""
+    if r.get("has_live_stats") and isinstance(r.get("rig_live_profit_day"), (int, float)):
+        return r["rig_live_profit_day"]
+    mp = r.get("rig_mining_profit_day")
+    return float(mp) if isinstance(mp, (int, float)) else 0.0
+
+
 def hive(args):
     inventory, skipped = hive_inventory(args.farm, online_only=not args.offline,
                                        no_live_stats=args.no_live_stats)
@@ -1185,8 +1196,9 @@ def hive(args):
             "profitable_rigs": len(profitable),
             "skipped_farms": skipped,
             "unmatched_models": sorted(unmatched),
-            "fleet_profit_day": round(sum(r["rig_best_profit_day"] for r in rig_rows), 2),
-            "fleet_profit_month": round(sum(r["rig_best_profit_day"] for r in rig_rows) * 30, 2),
+            "fleet_profit_day": round(sum(rig_actual_profit_day(r) for r in rig_rows), 2),
+            "fleet_profit_month": round(sum(rig_actual_profit_day(r) for r in rig_rows) * 30, 2),
+            "fleet_best_profit_day": round(sum(r["rig_best_profit_day"] for r in rig_rows), 2),
             "rigs": [{"farm": r["farm"], "rig": r["rig"],
                       "gpus": len(r["gpus"]),
                       "pareto": r.get("pareto"),
@@ -1255,7 +1267,10 @@ def print_table(payload: dict) -> None:
     if payload.get("mode") == "summary":
         cost = payload.get("cost")
         print(f"\nFleet: {', '.join(payload.get('farms_checked') or [])}  @ ${cost}/kWh")
-        print(f"Profit: ${payload['fleet_profit_day']}/day"
+        best_pot = payload.get("fleet_best_profit_day")
+        best_s = (f"  |  best-coin potential: ${best_pot}/day"
+                  if isinstance(best_pot, (int, float)) else "")
+        print(f"Profit: ${payload['fleet_profit_day']}/day (mining now){best_s}"
               f"  |  {payload['profitable_rigs']} profitable rigs, {payload['gpus_total']} GPUs")
         if payload.get("unmatched_models"):
             print(f"Unmatched models: {', '.join(payload['unmatched_models'])}")
