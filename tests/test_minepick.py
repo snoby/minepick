@@ -251,7 +251,7 @@ def test_cpu_live_profit_day_math_and_missing_data(monkeypatch):
     """CPU earnings use the GPU live-profit math; missing data → None, never guessed."""
     yield_rates = {"VRSC": 1e-6}  # coins/day per hashrate.no benchmark unit (H/s×1000)
     monkeypatch.setattr(m, "coin_price_lookup",
-                        lambda coin: 2.0 if coin == "VRSC" else None)
+                        lambda coin: 2.0 if coin in ("VRSC", "XEL") else None)
     # revenue 1e-6 × 1_000_000 H/s × 1000 (benchmark unit) × $2.00 = $2000.00
     # power 1000 W × 24 h × $0.10/kWh = $2.40
     with_power = m.cpu_live_profit_day(1_000_000, "VRSC", yield_rates, 0.10, 1000)
@@ -264,6 +264,29 @@ def test_cpu_live_profit_day_math_and_missing_data(monkeypatch):
     # nothing measured → None
     assert m.cpu_live_profit_day(None, "VRSC", yield_rates, 0.10, None) is None
     assert m.cpu_live_profit_day(1_000_000, None, yield_rates, 0.10, None) is None
+    # benchmark units vary per coin: unlisted coins default to scale 1 (XEL's
+    # benchmark file looks like plain H/s, unlike VRSC's H/s×1000)
+    xel = m.cpu_live_profit_day(1_000_000, "XEL", {"XEL": 1e-6}, 0.10, None)
+    assert xel is not None and abs(xel - 2.0) < 1e-6
+
+
+def test_hr_fetch_all_devices_coins_fallback_for_missing_preferred(monkeypatch):
+    """hashrate.no dropped the ?coin= filter on estimates — coins that are
+    nobody's best coin get their yield from /coins estimate.yield instead."""
+    def fake_hr(path, params):
+        if path == "/cpuEstimates" and "coin" not in params:
+            return {"9754": {"device": {"name": "EPYC 9754", "brand": "AMD"},
+                             "profit": {"ticker": "XEL", "yield": 21.4,
+                                        "revenue": 2.55, "profit": 1.68}}}
+        if path == "/coins":
+            return {"107": {"ticker": "VRSC",
+                            "estimate": {"yield": "7.88e-8"}}}
+        return {}
+    monkeypatch.setenv("COINS", "VRSC")
+    monkeypatch.setattr(m, "hr_fetch", fake_hr)
+    table, per_coin, yr = m.hr_fetch_all_devices("cpu", 0.09)
+    assert abs(yr["VRSC"] - 7.88e-8) < 1e-12
+    assert any(v.get("coin") == "XEL" for v in table.values())
 
 
 def test_hive_inventory_skips_offline_cpu_workers(monkeypatch):

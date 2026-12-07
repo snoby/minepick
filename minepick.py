@@ -246,6 +246,32 @@ SLUG_FIXES = {
 }
 
 
+def coin_yield_from_coins_endpoint(coin, cost):
+    """Per-coin yield from the /coins endpoint: coins/day per the benchmark
+    file's hashrate unit for that coin. Verified: /coins XEL estimate.yield
+    2.2648e-4 × EPYC 9754 benchmark 94,500 = 21.40 coins/day, exactly the
+    /cpuEstimates row value for the same device. Needed because hashrate.no
+    dropped the ?coin= filter on the estimates endpoints — estimate rows are
+    now best-coin-per-device, so coins that are nobody's best coin (e.g.
+    VRSC on CPUs since XEL pays more) no longer appear there at all."""
+    try:
+        payload = hr_fetch("/coins", {"coin": coin, "powerCost": cost})
+    except RuntimeError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    for entry in payload.values():
+        if isinstance(entry, dict) and (entry.get("ticker") or "").upper() == coin.upper():
+            y = (entry.get("estimate") or {}).get("yield")
+            if not y:
+                return None
+            try:
+                return float(y)
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
 def hr_fetch_all_devices(kind: str, cost) -> dict:
     """One fetch of the full estimate table; returns slug -> best row plus the
     per-coin profit table and per-coin yield-per-hashrate derived from the SAME
@@ -288,6 +314,17 @@ def hr_fetch_all_devices(kind: str, cost) -> dict:
             if cur is None or (row.get("profit_day") or float("-inf")) > (cur.get("profit_day") or float("-inf")):
                 if row.get("profit_day") is not None:
                     table[s] = row
+
+    # hashrate.no dropped the ?coin= filter on the estimates endpoints (seen
+    # 2026-12-07): estimate rows are best-coin-per-device now, so a preferred
+    # coin that is nobody's best coin has NO rows — take its yield from /coins
+    # instead, or live-profit for the mined coin becomes uncomputable and the
+    # fleet silently shows no mining values.
+    for c in preferred:
+        if c not in yield_rates:
+            y = coin_yield_from_coins_endpoint(c, cost)
+            if y:
+                yield_rates[c] = y
 
     # full per-coin profit table for "what am I mining now" lookups: {slug|COIN: profit}
     per_coin = {}
@@ -1062,20 +1099,25 @@ def rig_actual_profit_day(r) -> float:
     return float(mp) if isinstance(mp, (int, float)) else 0.0
 
 
-CPU_BENCHMARK_HASH_SCALE = 1000  # hashrate.no CPU benchmark hashrates are H/s×1000
+# hashrate.no benchmark-file hashrate units are NOT uniform across coins (each
+# algo's benchmark set ships in its own scale). Verified against real-world
+# hashrates: VRSC units are H/s×1000 (EPYC 7773X entry 145,290,000 ≈ 145.3
+# kH/s real; 7945HX ~47 kH/s plausible) while XEL entries look like plain H/s
+# (EPYC 9754 94,500 ≈ 94.5 kH/s). Coins without a verified entry default to 1 —
+# extend the map only with an empirically verified anchor.
+CPU_BENCHMARK_HASH_SCALES = {"vrsc": 1000}
 
 
 def cpu_live_profit_day(cpu_hash, coin, yield_rates, cost, watts):
     """Net $/day for a CPU-only rig from its measured hashrate — same math as
     the GPU live path (yield-per-hash × hash × price − watts·24·$/kWh/1000).
     cpu_hash is plain H/s as HiveOS reports it in miners_summary; yield_rates
-    are coins/day per hashrate.no CPU-benchmark hashrate unit, which is
-    H/s×1000 (verified for VRSC: the benchmark file lists EPYC 7773X at
-    145,290,000 ≈ 145.3 kH/s real-world — the same scaled-benchmark situation
-    that needs ×1024 on the GPU side). None when the mined coin has no yield
-    or price data — never guess. CPU boxes report no power sensors
-    (power_draw=0), so watts is usually falsy: revenue-only, and the caller
-    flags cpu_power_known=False so the UI can mark it with '+? power'."""
+    are coins/day per the benchmark file's hashrate unit for that coin, which
+    for VRSC is H/s×1000 (see CPU_BENCHMARK_HASH_SCALES — the CPU sibling of
+    the GPU path's ×1024). None when the mined coin has no yield or price
+    data — never guess. CPU boxes report no power sensors (power_draw=0), so
+    watts is usually falsy: revenue-only, and the caller flags
+    cpu_power_known=False so the UI can mark it with '+? power'."""
     if not cpu_hash or not coin:
         return None
     mcu = COIN_ALIASES.get(str(coin).lower(), str(coin).upper())
@@ -1083,7 +1125,7 @@ def cpu_live_profit_day(cpu_hash, coin, yield_rates, cost, watts):
     price = coin_price_lookup(mcu)
     if not (yph and price):
         return None
-    rev = yph * cpu_hash * CPU_BENCHMARK_HASH_SCALE * price
+    rev = yph * cpu_hash * CPU_BENCHMARK_HASH_SCALES.get(mcu.lower(), 1) * price
     return rev - (watts or 0) * 24 / 1000 * (cost if cost is not None else 0.10)
 
 
