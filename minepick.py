@@ -1129,18 +1129,59 @@ def cpu_live_profit_day(cpu_hash, coin, yield_rates, cost, watts):
     return rev - (watts or 0) * 24 / 1000 * (cost if cost is not None else 0.10)
 
 
-def cpu_best_coin(cpu_hash, yield_rates, cost, watts):
-    """Best-paying coin for a CPU-only rig at its MEASURED hashrate —
-    cpu_live_profit_day applied to every coin with a known yield + price,
-    max taken. Returns (coin, profit) or None when nothing is priced (never
-    guesses). This is the CPU sibling of the GPU table's per-device
-    best-coin row: it powers the same Best / +if-switched comparison."""
+def cpu_model_slug(cpu_model, cpu_table):
+    """Resolve a HiveOS CPU name ("AMD Ryzen 9 7950X3D") to hashrate.no's CPU
+    slug space. Longest containment match wins, so "7950x3d" beats "7950x" for
+    an X3D box — sibling models benchmark differently and a greedy first
+    substring match mis-anchors them. None when the model is unknown."""
+    s = slug(cpu_model)
+    if not s:
+        return None
+    fixed = SLUG_FIXES.get(s, s)
+    if fixed in cpu_table:
+        return fixed
+    # user config aliases: "HiveOS Name=hashrate.no Model" pairs from MODEL_ALIASES
+    for raw in (os.environ.get("MODEL_ALIASES") or "").split(","):
+        if "=" in raw:
+            hive_name, hr_model = raw.split("=", 1)
+            if slug(hive_name) == s and slug(hr_model) in cpu_table:
+                return slug(hr_model)
     best = None
-    for coin in yield_rates:
-        p = cpu_live_profit_day(cpu_hash, coin, yield_rates, cost, watts)
-        if p is not None and (best is None or p > best[1]):
-            best = (coin, p)
+    for cand in cpu_table:
+        if cand and (cand in s or s in cand):
+            if best is None or len(cand) > len(best):
+                best = cand
     return best
+
+
+def cpu_best_coin(cpu_model, cpu_table, cpu_per_coin):
+    """Best-paying coin for a CPU-only rig, on hashrate.no's OWN per-model
+    benchmark numbers (the site's calculator): every coin priced at its OWN
+    algorithm's benchmark hashrate for this CPU model. NEVER price one coin
+    with another algo's hashrate — a 7950X does ~60 kH/s VerusHash but only
+    ~24.6 kH/s Xelis-Hash, and doing so overstated XEL ~2.5x ($2.02/day shown
+    where the calculator says $0.83 revenue; caught live 2026-12-09).
+    Returns (coin, profit, slug) or None when the model or its coin data is
+    unknown — never guesses. The rig's measured hashrate stays reserved for
+    its mined coin's live number (same algo, so the units match)."""
+    anchor = cpu_model_slug(cpu_model, cpu_table)
+    if not anchor:
+        return None
+    s = slug(cpu_model)
+    fixed = SLUG_FIXES.get(s, s)
+    candidates = {}
+    for key_s in {anchor, s, fixed}:
+        if not key_s:
+            continue
+        for k, profit in cpu_per_coin.items():
+            if isinstance(profit, (int, float)) and k.startswith(f"{key_s}|"):
+                coin = k.split("|", 1)[1]
+                if coin not in candidates or profit > candidates[coin]:
+                    candidates[coin] = profit
+    if not candidates:
+        return None
+    coin = max(candidates, key=lambda c: candidates[c])
+    return coin, candidates[coin], anchor
 
 
 def hive(args):
@@ -1160,13 +1201,16 @@ def hive(args):
 
     # ONE hashrate.no fetch for all devices, then local matching
     table, per_coin, yield_rates = hr_fetch_all_devices(args.kind, args.cost)
-    # CPU-kind yield table: per-H/s coin yield for CPU-only rigs' live earnings.
+    # CPU-kind tables: per-H/s coin yield for CPU-only rigs' live earnings
+    # (mined coin only — same algo as the measured hashrate) plus the per-model
+    # per-coin profit table + best rows that power their best-coin comparison.
     # Failing here only leaves CPU rigs unpriced — the report still renders.
-    cpu_yield_rates = {}
+    cpu_table, cpu_per_coin, cpu_yield_rates = {}, {}, {}
     if not args.no_live_stats:
         try:
-            _cpu_table, _cpu_per_coin, cpu_yield_rates = hr_fetch_all_devices("cpu", args.cost)
+            cpu_table, cpu_per_coin, cpu_yield_rates = hr_fetch_all_devices("cpu", args.cost)
         except RuntimeError:  # HashrateApiError is a RuntimeError; CPU rigs just stay unpriced
+            cpu_table = cpu_per_coin = {}
             cpu_yield_rates = {}
 
     # LOCAL COINS (hashrate.no-unknown): merge their yields/prices into the
@@ -1220,8 +1264,11 @@ def hive(args):
                     rig["cpu_live_profit_day"] = max(rig.get("cpu_live_profit_day") or 0.0, cp)
                     if not watts:
                         rig["cpu_power_known"] = False
-                cpu_best = cpu_best_coin(inv["cpu_hash"], cpu_yield_rates,
-                                         args.cost, watts)
+                # best-coin comparison on hashrate.no's per-model benchmarks:
+                # each coin priced at its OWN algo's hashrate for this CPU
+                # (a measured VerusHash rate must never price another algo —
+                # it overstated XEL ~2.5x, caught live 2026-12-09)
+                cpu_best = cpu_best_coin(inv.get("cpu"), cpu_table, cpu_per_coin)
                 if cpu_best:
                     rig["cpu_best_coin"] = cpu_best[0]
                     rig["cpu_best_profit_day"] = cpu_best[1]
@@ -1231,11 +1278,20 @@ def hive(args):
                     rig["already_mining"] = (match if "already_mining" not in rig
                                              else (rig["already_mining"] and match))
                     if mc:
-                        if cp is not None:
-                            # mined-coin earnings feed the switch-gain math
-                            rig["rig_mining_profit_day"] = (rig.get("rig_mining_profit_day", 0.0) + cp)
+                        # switch-gain basis: the mined coin's benchmark profit for
+                        # this model — same estimator basis as the best coin, like
+                        # the GPU path (the measured live number stays in the live
+                        # column, priced only for its own algo)
+                        mcu = COIN_ALIASES.get(str(mc).lower(), str(mc).upper())
+                        s0 = slug(inv.get("cpu") or "")
+                        mined_profit = next((cpu_per_coin[f"{k}|{mcu}"]
+                                             for k in (cpu_best[2], s0, SLUG_FIXES.get(s0, s0))
+                                             if k and isinstance(cpu_per_coin.get(f"{k}|{mcu}"), (int, float))),
+                                            None)
+                        if mined_profit is not None:
+                            rig["rig_mining_profit_day"] = (rig.get("rig_mining_profit_day", 0.0) + mined_profit)
                         else:
-                            rig["gain_known"] = False  # mining something unpriced
+                            rig["gain_known"] = False  # mined coin unpriced for this model
             continue
         # live-measured profit for the coin actually being mined (online rigs only)
         live_profit = None

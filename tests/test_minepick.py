@@ -273,34 +273,54 @@ def test_cpu_live_profit_day_math_and_missing_data(monkeypatch):
     assert xel is not None and abs(xel - 2.0) < 1e-6
 
 
-def test_cpu_best_coin_picks_max_and_skips_unpriced(monkeypatch):
-    """Best coin for a CPU rig = max over every priced coin at measured hash."""
-    monkeypatch.setattr(m, "coin_price_lookup",
-                        lambda coin: {"VRSC": 0.30, "XEL": 20.0}.get(coin))
-    yr = {"VRSC": 1e-9, "XEL": 2e-6}  # VRSC benchmark unit is H/s×1000
-    # VRSC: 1e-9 × 100_000 × 1000 × $0.30 = $0.03; XEL: 2e-6 × 100_000 × 1 × $20 = $4.00
-    assert m.cpu_best_coin(100_000, yr, 0.10, None) == ("XEL", pytest.approx(4.0))
-    # no priced coin → None, never a guessed best coin
-    assert m.cpu_best_coin(100_000, {"NOPE": 1e-9}, 0.10, None) is None
-    # nothing measured → None
-    assert m.cpu_best_coin(None, yr, 0.10, None) is None
+def test_cpu_model_slug_longest_match_beats_sibling():
+    """Sibling CPU models benchmark differently — an X3D box must anchor to
+    7950x3d, never the shorter 7950x substring."""
+    table = {"7950x": {}, "7950x3d": {}}
+    assert m.cpu_model_slug("AMD Ryzen 9 7950X3D", table) == "7950x3d"
+    assert m.cpu_model_slug("AMD Ryzen 9 7950X", table) == "7950x"
+    assert m.cpu_model_slug("Totally Unknown CPU", table) is None
+    assert m.cpu_model_slug(None, table) is None
+
+
+def test_cpu_best_coin_benchmark_basis_not_measured_hash():
+    """Best coin comes from per-model benchmarks in each coin's OWN algo —
+    never the rig's measured VerusHash hashrate (doing so overstated XEL
+    ~2.5x: 7950x XEL is $0.29/day, not $2.02)."""
+    cpu_table = {"7950x": {"device_id": "7950x", "coin": "XEL", "profit_day": 0.294},
+                 "7950x3d": {"device_id": "7950x3d", "coin": "XTM-RX", "profit_day": 0.31}}
+    cpu_per_coin = {"7950x|XEL": 0.294, "7950x|VRSC": 0.26}
+    # X3D anchors to its own slug: XEL has no X3D benchmark there, so VRSC wins
+    x3d_per_coin = {"7950x|XEL": 0.294, "7950x|VRSC": 0.26, "7950x3d|VRSC": 0.20}
+    assert m.cpu_best_coin("AMD Ryzen 9 7950X", cpu_table,
+                           cpu_per_coin) == ("XEL", pytest.approx(0.294), "7950x")
+    assert m.cpu_best_coin("AMD Ryzen 9 7950X3D", cpu_table,
+                           x3d_per_coin) == ("VRSC", pytest.approx(0.20), "7950x3d")
+    # unknown model / no benchmark data → None, never guessed
+    assert m.cpu_best_coin("Totally Unknown CPU", cpu_table, cpu_per_coin) is None
+    assert m.cpu_best_coin("AMD Ryzen 9 7950X", {}, {}) is None
 
 
 def test_hive_summary_cpu_best_coin_and_switch(monkeypatch):
-    """CPU-only rigs get the same Best / +if-switched comparison as GPU rigs."""
+    """CPU-only rigs get the same Best / +if-switched comparison as GPU rigs,
+    priced from per-model benchmarks in each coin's own algorithm."""
     inventory = [{"farm": "f", "rig": "cpu-rig", "status": "online", "gpu": None,
                   "cpu": "AMD Ryzen 9 7950X", "cpu_hash": 100_000,
                   "mining_coins": ["VRSC"], "rig_power_draw": None}]
     monkeypatch.setattr(m, "hive_inventory",
                         lambda farm, online_only=True, no_live_stats=False: (inventory, []))
     monkeypatch.setattr(m, "local_coins_file", lambda: "")
+    cpu_table = {"7950x": {"device_id": "7950x", "coin": "XEL", "profit_day": 0.29}}
+    cpu_per_coin = {"7950x|XEL": 0.29, "7950x|VRSC": 0.26}
 
     def fake_hrad(kind, cost):
-        return {}, {}, ({"VRSC": 1e-9, "XEL": 2e-6} if kind == "cpu" else {})
+        if kind == "cpu":
+            return cpu_table, cpu_per_coin, {"VRSC": 1e-9, "XEL": 2e-6}
+        return {}, {}, {}
 
     monkeypatch.setattr(m, "hr_fetch_all_devices", fake_hrad)
     monkeypatch.setattr(m, "coin_price_lookup",
-                        lambda coin: {"VRSC": 0.30, "XEL": 20.0}.get(coin))
+                        lambda coin: {"VRSC": 0.30}.get(coin))
     args = SimpleNamespace(farm=None, rig=None, offline=False, no_live_stats=False,
                            inventory_only=False, kind="gpu", cost=0.10,
                            summary=True, format="json")
@@ -311,22 +331,24 @@ def test_hive_summary_cpu_best_coin_and_switch(monkeypatch):
             m.hive(args)
         return json.loads(buf.getvalue())
 
-    # mining VRSC while XEL pays more → switch opportunity, honest gain
+    # mining VRSC; the measured VerusHash hash prices the LIVE column only
     s = run_summary()
     rig = next(r for r in s["rigs"] if r["rig"] == "cpu-rig")
     assert rig["cpu_only"] is True
     assert rig["best_coin"] == "XEL"
     assert rig["already_mining"] is False
-    assert rig["live_profit_day"] == pytest.approx(0.03, abs=1e-9)  # VRSC live
-    assert rig["profit_day"] == pytest.approx(4.0)                  # best-coin potential
-    assert s["profitable_rigs"] == 1           # CPU box counts as profitable now
-    assert s["fleet_best_profit_day"] == pytest.approx(4.0)
+    assert rig["live_profit_day"] == pytest.approx(0.03, abs=1e-9)  # measured VRSC
+    assert rig["profit_day"] == pytest.approx(0.29)                 # benchmark best
+    # the XEL yield_rate × 100 kH/s measured hash would be $4.00 — must NOT leak in
+    assert rig["profit_day"] < 1.0
+    assert s["profitable_rigs"] == 1
+    assert s["fleet_best_profit_day"] == pytest.approx(0.29)
     sw = next(s for s in s["switches"] if s["rig"] == "cpu-rig")
     assert (sw["from"], sw["to"]) == ("VRSC", "XEL")
-    assert sw["gain_day"] == pytest.approx(3.97, abs=1e-9)   # 4.00 − 0.03
-    assert sw["gain_month"] == pytest.approx(119.10, abs=1e-9)
+    assert sw["gain_day"] == pytest.approx(0.03, abs=1e-9)   # 0.29 − 0.26, benchmark basis
+    assert sw["gain_month"] == pytest.approx(0.90, abs=1e-9)
 
-    # mined coin unpriced → comparison still runs, gain honestly unknown
+    # mined coin absent from the benchmark table → gain honestly unknown
     inventory[0]["mining_coins"] = ["NOPE"]
     s = run_summary()
     rig = next(r for r in s["rigs"] if r["rig"] == "cpu-rig")
@@ -341,7 +363,7 @@ def test_hive_summary_cpu_best_coin_and_switch(monkeypatch):
     assert rig["already_mining"] is True
     assert not [x for x in s["switches"] if x["rig"] == "cpu-rig"]
 
-    # nothing priced at all → no best coin, no phantom switch row
+    # no benchmark data at all → no best coin, no phantom switch row
     inventory[0]["mining_coins"] = ["VRSC"]
     monkeypatch.setattr(m, "hr_fetch_all_devices",
                         lambda kind, cost: ({}, {}, {}))
