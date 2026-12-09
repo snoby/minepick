@@ -3,10 +3,13 @@
 No network access: tests monkeypatch minepick's HTTP layer (cached_fetch) to
 serve fixture files. Run with:  python3 -m pytest tests/ -v
 """
+import contextlib
+import io
 import json
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -268,6 +271,84 @@ def test_cpu_live_profit_day_math_and_missing_data(monkeypatch):
     # benchmark file looks like plain H/s, unlike VRSC's H/s×1000)
     xel = m.cpu_live_profit_day(1_000_000, "XEL", {"XEL": 1e-6}, 0.10, None)
     assert xel is not None and abs(xel - 2.0) < 1e-6
+
+
+def test_cpu_best_coin_picks_max_and_skips_unpriced(monkeypatch):
+    """Best coin for a CPU rig = max over every priced coin at measured hash."""
+    monkeypatch.setattr(m, "coin_price_lookup",
+                        lambda coin: {"VRSC": 0.30, "XEL": 20.0}.get(coin))
+    yr = {"VRSC": 1e-9, "XEL": 2e-6}  # VRSC benchmark unit is H/s×1000
+    # VRSC: 1e-9 × 100_000 × 1000 × $0.30 = $0.03; XEL: 2e-6 × 100_000 × 1 × $20 = $4.00
+    assert m.cpu_best_coin(100_000, yr, 0.10, None) == ("XEL", pytest.approx(4.0))
+    # no priced coin → None, never a guessed best coin
+    assert m.cpu_best_coin(100_000, {"NOPE": 1e-9}, 0.10, None) is None
+    # nothing measured → None
+    assert m.cpu_best_coin(None, yr, 0.10, None) is None
+
+
+def test_hive_summary_cpu_best_coin_and_switch(monkeypatch):
+    """CPU-only rigs get the same Best / +if-switched comparison as GPU rigs."""
+    inventory = [{"farm": "f", "rig": "cpu-rig", "status": "online", "gpu": None,
+                  "cpu": "AMD Ryzen 9 7950X", "cpu_hash": 100_000,
+                  "mining_coins": ["VRSC"], "rig_power_draw": None}]
+    monkeypatch.setattr(m, "hive_inventory",
+                        lambda farm, online_only=True, no_live_stats=False: (inventory, []))
+    monkeypatch.setattr(m, "local_coins_file", lambda: "")
+
+    def fake_hrad(kind, cost):
+        return {}, {}, ({"VRSC": 1e-9, "XEL": 2e-6} if kind == "cpu" else {})
+
+    monkeypatch.setattr(m, "hr_fetch_all_devices", fake_hrad)
+    monkeypatch.setattr(m, "coin_price_lookup",
+                        lambda coin: {"VRSC": 0.30, "XEL": 20.0}.get(coin))
+    args = SimpleNamespace(farm=None, rig=None, offline=False, no_live_stats=False,
+                           inventory_only=False, kind="gpu", cost=0.10,
+                           summary=True, format="json")
+
+    def run_summary():
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            m.hive(args)
+        return json.loads(buf.getvalue())
+
+    # mining VRSC while XEL pays more → switch opportunity, honest gain
+    s = run_summary()
+    rig = next(r for r in s["rigs"] if r["rig"] == "cpu-rig")
+    assert rig["cpu_only"] is True
+    assert rig["best_coin"] == "XEL"
+    assert rig["already_mining"] is False
+    assert rig["live_profit_day"] == pytest.approx(0.03, abs=1e-9)  # VRSC live
+    assert rig["profit_day"] == pytest.approx(4.0)                  # best-coin potential
+    assert s["profitable_rigs"] == 1           # CPU box counts as profitable now
+    assert s["fleet_best_profit_day"] == pytest.approx(4.0)
+    sw = next(s for s in s["switches"] if s["rig"] == "cpu-rig")
+    assert (sw["from"], sw["to"]) == ("VRSC", "XEL")
+    assert sw["gain_day"] == pytest.approx(3.97, abs=1e-9)   # 4.00 − 0.03
+    assert sw["gain_month"] == pytest.approx(119.10, abs=1e-9)
+
+    # mined coin unpriced → comparison still runs, gain honestly unknown
+    inventory[0]["mining_coins"] = ["NOPE"]
+    s = run_summary()
+    rig = next(r for r in s["rigs"] if r["rig"] == "cpu-rig")
+    assert rig["best_coin"] == "XEL" and rig["live_profit_day"] is None
+    sw = next(s for s in s["switches"] if s["rig"] == "cpu-rig")
+    assert sw["gain_day"] is None and sw["gain_month"] is None
+
+    # already mining the best coin → optimal, no switch row
+    inventory[0]["mining_coins"] = ["XEL"]
+    s = run_summary()
+    rig = next(r for r in s["rigs"] if r["rig"] == "cpu-rig")
+    assert rig["already_mining"] is True
+    assert not [x for x in s["switches"] if x["rig"] == "cpu-rig"]
+
+    # nothing priced at all → no best coin, no phantom switch row
+    inventory[0]["mining_coins"] = ["VRSC"]
+    monkeypatch.setattr(m, "hr_fetch_all_devices",
+                        lambda kind, cost: ({}, {}, {}))
+    s = run_summary()
+    rig = next(r for r in s["rigs"] if r["rig"] == "cpu-rig")
+    assert rig["best_coin"] is None
+    assert not [x for x in s["switches"] if x["rig"] == "cpu-rig"]
 
 
 def test_hr_fetch_all_devices_coins_fallback_for_missing_preferred(monkeypatch):

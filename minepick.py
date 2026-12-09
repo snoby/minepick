@@ -1129,6 +1129,20 @@ def cpu_live_profit_day(cpu_hash, coin, yield_rates, cost, watts):
     return rev - (watts or 0) * 24 / 1000 * (cost if cost is not None else 0.10)
 
 
+def cpu_best_coin(cpu_hash, yield_rates, cost, watts):
+    """Best-paying coin for a CPU-only rig at its MEASURED hashrate —
+    cpu_live_profit_day applied to every coin with a known yield + price,
+    max taken. Returns (coin, profit) or None when nothing is priced (never
+    guesses). This is the CPU sibling of the GPU table's per-device
+    best-coin row: it powers the same Best / +if-switched comparison."""
+    best = None
+    for coin in yield_rates:
+        p = cpu_live_profit_day(cpu_hash, coin, yield_rates, cost, watts)
+        if p is not None and (best is None or p > best[1]):
+            best = (coin, p)
+    return best
+
+
 def hive(args):
     inventory, skipped = hive_inventory(args.farm, online_only=not args.offline,
                                        no_live_stats=args.no_live_stats)
@@ -1189,19 +1203,39 @@ def hive(args):
                                     "mining_coins": inv.get("mining_coins") or [],
                                     "rig_best_profit_day": 0.0})
         if not inv.get("gpu"):
-            # CPU-only worker row: no GPU math, but keep the box visible
+            # CPU-only worker row: no GPU math, but keep the box visible and
+            # give it the same best-coin comparison GPU rigs get, priced from
+            # its measured hashrate against every coin with a known CPU yield
+            # (COINS-preferred coins ride in via the /coins yield fallback).
             rig["cpu_only"] = True
             if inv.get("cpu"):
                 rig["cpu"] = inv["cpu"]
             if inv.get("cpu_hash"):
                 rig["cpu_hash"] = max(rig.get("cpu_hash") or 0, inv["cpu_hash"])
                 mc = (inv.get("mining_coins") or [None])[0]
+                watts = inv.get("rig_power_draw")
                 cp = cpu_live_profit_day(inv["cpu_hash"], mc, cpu_yield_rates,
-                                         args.cost, inv.get("rig_power_draw"))
+                                         args.cost, watts)
                 if cp is not None:
                     rig["cpu_live_profit_day"] = max(rig.get("cpu_live_profit_day") or 0.0, cp)
-                    if not inv.get("rig_power_draw"):
+                    if not watts:
                         rig["cpu_power_known"] = False
+                cpu_best = cpu_best_coin(inv["cpu_hash"], cpu_yield_rates,
+                                         args.cost, watts)
+                if cpu_best:
+                    rig["cpu_best_coin"] = cpu_best[0]
+                    rig["cpu_best_profit_day"] = cpu_best[1]
+                    # rank/count the box in the fleet's best-coin math
+                    rig["rig_best_profit_day"] += cpu_best[1]
+                    match = coin_matches([mc], cpu_best[0]) if mc else False
+                    rig["already_mining"] = (match if "already_mining" not in rig
+                                             else (rig["already_mining"] and match))
+                    if mc:
+                        if cp is not None:
+                            # mined-coin earnings feed the switch-gain math
+                            rig["rig_mining_profit_day"] = (rig.get("rig_mining_profit_day", 0.0) + cp)
+                        else:
+                            rig["gain_known"] = False  # mining something unpriced
             continue
         # live-measured profit for the coin actually being mined (online rigs only)
         live_profit = None
@@ -1354,7 +1388,8 @@ def hive(args):
                       "cpu_only": r.get("cpu_only", False),
                       "cpu_power_known": r.get("cpu_power_known"),
                       "pareto": r.get("pareto"),
-                      "best_coin": next((g["best_coin"] for g in r["gpus"] if g["best_coin"]), None),
+                      "best_coin": (next((g["best_coin"] for g in r["gpus"] if g["best_coin"]), None)
+                                    or r.get("cpu_best_coin")),
                       "coin_split": r.get("coin_split") or {},
                       "mining": r.get("mining_coins") or [],
                       "already_mining": r.get("already_mining", False),
@@ -1368,14 +1403,16 @@ def hive(args):
             "switches": [{"farm": r["farm"], "rig": r["rig"],
                           "gpus": len(r["gpus"]),
                           "from": (r.get("mining_coins") or ["-"])[0],
-                          "to": next((g["best_coin"] for g in r["gpus"] if g["best_coin"]), None),
+                          "to": (next((g["best_coin"] for g in r["gpus"] if g["best_coin"]), None)
+                                 or r.get("cpu_best_coin")),
                           "gain_day": (round(r["rig_best_profit_day"] - r.get("rig_mining_profit_day", 0.0), 2)
                                        if r.get("gain_known", True) else None),
                           "gain_month": (round((r["rig_best_profit_day"] - r.get("rig_mining_profit_day", 0.0)) * 30, 2)
                                          if r.get("gain_known", True) else None)}
                          for r in rig_rows
                          if not r.get("already_mining", False)
-                         and not r.get("cpu_only") and r.get("mining_coins")],
+                         and r.get("mining_coins")
+                         and (not r.get("cpu_only") or r.get("cpu_best_coin"))],
         }
         if args.format == "table":
             print_table(summary)
