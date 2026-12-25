@@ -4,10 +4,13 @@ No network access: tests monkeypatch minepick's HTTP layer (cached_fetch) to
 serve fixture files. Run with:  python3 -m pytest tests/ -v
 """
 import contextlib
+import hashlib
 import io
 import json
 import os
 import sys
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -24,14 +27,19 @@ def load(name):
 
 
 @pytest.fixture(autouse=True)
-def clean_env(monkeypatch):
-    """Isolate tests from the real environment/env file."""
+def clean_env(monkeypatch, tmp_path):
+    """Isolate tests from the real environment/env file and the real disk cache."""
     for k in m.ENV_KEYS:
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setenv("MINEPICK_ENV", "/nonexistent")
+    monkeypatch.setattr(m, "CACHE_DIR", str(tmp_path))
     monkeypatch.setattr(m, "_price_cache", {})
     monkeypatch.setattr(m, "_bench_cache", {})
     monkeypatch.setattr(m, "_all_coins_payload", None)
+    monkeypatch.setattr(m, "_quota_body_this_run", None, raising=False)
+    monkeypatch.setattr(m, "_refresh_memo", {}, raising=False)
+    monkeypatch.setattr(m, "_fetch_failures", [], raising=False)
+    monkeypatch.setattr(m, "_stale_notes", {}, raising=False)
     m.CACHE_TTL = 0  # never trust a developer's real disk cache in tests
 
 
@@ -636,3 +644,461 @@ def test_mark_pareto():
            {"rig": "b", "rig_best_profit_day": 10, "profit_per_watt": 0.02}]
     m.mark_pareto(tie)
     assert all(r["pareto"] for r in tie)
+
+
+# ---------------------------------------------------------------- caching
+
+def test_cache_key_drops_api_key_and_cost_noise():
+    """apiKey rotates the caller, not prices/benchmarks — but the *Estimates
+    payloads carry the account's custom hashrates, so a key hash stays in the
+    key there. powerCost only changes the Estimates payloads."""
+    a = "https://hashrate.no/api/v2/gpuEstimates?apiKey=AAA&powerCost=0.09"
+    b = "https://hashrate.no/api/v2/gpuEstimates?apiKey=BBB&powerCost=0.09"
+    ka, kb = m.cache_key(a), m.cache_key(b)
+    assert ka == m.cache_key(a), "key must be stable"
+    assert ka != kb, "account-scoped estimates must not share an entry"
+    assert ka.startswith("https://hashrate.no/api/v2/gpuEstimates?")
+    assert "powerCost=0.09" in ka and "AAA" not in ka, "raw key never in the cache key"
+    assert "apiKey" not in ka
+    p1 = "https://hashrate.no/api/v2/coins?apiKey=AAA&coin=QUAN&powerCost=0.09"
+    p2 = "https://hashrate.no/api/v2/coins?apiKey=BBB&coin=QUAN"
+    assert m.cache_key(p1) == m.cache_key(p2) == \
+        "https://hashrate.no/api/v2/coins?coin=QUAN"
+    bm1 = "https://hashrate.no/api/v2/benchmarks?apiKey=AAA&coin=PRL"
+    bm2 = "https://hashrate.no/api/v2/benchmarks?coin=PRL&apiKey=BBB"
+    assert m.cache_key(bm1) == m.cache_key(bm2) == \
+        "https://hashrate.no/api/v2/benchmarks?coin=PRL"
+
+
+def test_refresh_keeps_benchmarks_cached(monkeypatch, tmp_path):
+    """--refresh makes prices/estimates live but leaves near-static benchmarks
+    on their long TTL (one call per coin; a click must not re-buy them)."""
+    monkeypatch.setattr(m, "CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(m, "CACHE_TTL", 1800)
+    monkeypatch.setattr(m, "BENCH_TTL", 21600)
+    monkeypatch.setattr(m, "FORCE_REFRESH", True)
+    monkeypatch.setenv("HASHRATE_NO_API_KEY", "fake")
+    bench = "https://hashrate.no/api/v2/benchmarks?apiKey=fake&coin=PRL"
+    price = "https://hashrate.no/api/v2/coins?apiKey=fake&coin=PRL"
+    m.cache_put(m.cache_path(bench), {"b": 1})
+    m.cache_put(m.cache_path(price), {"p": 1})
+    calls = []
+
+    def http(url, headers, quiet=False):
+        calls.append(url)
+        return {"live": True}
+
+    monkeypatch.setattr(m, "http_json", http)
+    assert m.cached_fetch(bench, {}) == {"b": 1}, "benchmark must stay cached on refresh"
+    assert calls == []
+    assert m.cached_fetch(price, {}) == {"live": True}, "price must go live on refresh"
+    assert len(calls) == 1
+
+
+def test_tiered_ttl_browser(monkeypatch, tmp_path):
+    """Benchmarks outlive prices: a 1000 s-old benchmark is still served while
+    a 1000 s-old price entry has expired."""
+    monkeypatch.setattr(m, "CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(m, "CACHE_TTL", 1800)
+    monkeypatch.setattr(m, "PRICE_TTL", 180)
+    monkeypatch.setattr(m, "BENCH_TTL", 21600)
+    monkeypatch.setattr(m, "FORCE_REFRESH", False)
+    price = "https://hashrate.no/api/v2/coins?apiKey=k&coin=PRL"
+    bench = "https://hashrate.no/api/v2/benchmarks?apiKey=k&coin=PRL"
+    m.cache_put(m.cache_path(price), {"p": 1})
+    m.cache_put(m.cache_path(bench), {"b": 2})
+    old = time.time() - 1000
+    os.utime(m.cache_path(price), (old, old))
+    os.utime(m.cache_path(bench), (old, old))
+    assert m.cache_get(price)[0] is None, "price entry should be expired"
+    assert m.cache_get(bench)[0] == {"b": 2}, "benchmark entry should still be served"
+
+
+def test_refresh_flag_ignores_cache(monkeypatch, tmp_path):
+    """--refresh (FORCE_REFRESH) must reach past a fresh disk entry."""
+    monkeypatch.setattr(m, "CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(m, "CACHE_TTL", 1800)
+    monkeypatch.setenv("HASHRATE_NO_API_KEY", "fake")
+    url = "https://hashrate.no/api/v2/coins?apiKey=fake&coin=PRL"
+    m.cache_put(m.cache_path(url), {"stale": True})
+    live = {"fresh": True}
+    monkeypatch.setattr(m, "http_json", lambda *a, **k: live)
+    assert m.cached_fetch(url, {}) == {"stale": True}     # warm cache wins
+    monkeypatch.setattr(m, "FORCE_REFRESH", True)
+    assert m.cached_fetch(url, {}) == live                # refresh goes live
+    assert m.cached_fetch(url, {}) == live
+
+
+def test_quota_error_body_backoff(monkeypatch, tmp_path):
+    """One quota error body stops the retry storm: the last good copy is
+    served stale (no exception) and the API is not hit again."""
+    monkeypatch.setattr(m, "CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(m, "CACHE_TTL", 1800)
+    monkeypatch.setattr(m, "PRICE_TTL", 0)       # force the cached row stale
+    monkeypatch.setattr(m, "QUOTA_BACKOFF", 60)
+    monkeypatch.setattr(m, "FORCE_REFRESH", False)
+    monkeypatch.setattr(m, "_quota_body_this_run", None)
+    monkeypatch.setenv("HASHRATE_NO_API_KEY", "fake")
+    url = "https://hashrate.no/api/v2/coins?apiKey=fake&coin=PRL"
+    good = {"PRL": {"price": {"USD": 1.0}}}
+    m.cache_put(m.cache_path(url), good)
+    calls = []
+    err = {"title": "An error occurred", "detail": "Monthly usage exceeded"}
+
+    def http(url, headers, quiet=False):
+        calls.append(url)
+        return err
+
+    monkeypatch.setattr(m, "http_json", http)
+    assert m.hr_fetch("/coins", {"coin": "PRL"}) == good, "stale copy beats an error body"
+    assert len(calls) == 1
+    assert m.hr_fetch("/coins", {"coin": "PRL"}) == good   # stale, no API call
+    assert len(calls) == 1, "blocked run must not re-hit the API"
+    # the block is persisted too: a later run (in-run memory cleared) stays blocked
+    assert os.path.exists(m._quota_sentinel_path()), "block must be written to disk"
+    monkeypatch.setattr(m, "_quota_body_this_run", None)
+    assert m.quota_blocked_body() == err
+
+
+def test_hashrate_stale_copy_older_than_cap_is_ignored(monkeypatch, tmp_path):
+    """A cached hashrate.no copy older than MINEPICK_STALE_MAX is not served;
+    the failure surfaces instead of passing off ancient prices as current."""
+    monkeypatch.setattr(m, "CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(m, "CACHE_TTL", 1800)
+    monkeypatch.setattr(m, "PRICE_TTL", 0)
+    monkeypatch.setattr(m, "STALE_MAX", 600)
+    monkeypatch.setenv("HASHRATE_NO_API_KEY", "fake")
+    url = "https://hashrate.no/api/v2/coins?apiKey=fake&coin=PRL"
+    m.cache_put(m.cache_path(url), {"old": True})
+    old = time.time() - 3600
+    os.utime(m.cache_path(url), (old, old))
+    monkeypatch.setattr(m, "http_json",
+                        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("dead")))
+    with pytest.raises(RuntimeError):
+        m.cached_fetch(url, {})
+
+
+def test_swallowed_failure_is_recorded_and_reported(monkeypatch, tmp_path, capsys):
+    """A hashrate.no failure that a helper swallows is no longer silent: it is
+    listed in the run's warnings (stderr + summary JSON field)."""
+    monkeypatch.setattr(m, "CACHE_DIR", str(tmp_path))   # no real cache to fall back on
+    monkeypatch.setenv("HASHRATE_NO_API_KEY", "fake")
+    monkeypatch.setattr(m, "http_json",
+                        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
+    m._fetch_failures.clear()
+    assert m.benchmarks_for("PRL") == {}
+    assert len(m._fetch_failures) == 1 and "benchmarks PRL" in m._fetch_failures[0][0]
+    m.report_fetch_failures()
+    err = capsys.readouterr().err
+    assert "minepick: warning:" in err and "benchmarks:" in err and "(x1)" not in err
+    payload = m.attach_fetch_warnings({"mode": "summary"})
+    assert payload["fetch_warnings"]
+
+
+def test_stale_serve_is_reported_in_stale_warnings(monkeypatch, tmp_path, capsys):
+    """Serving an old cache copy must reach the JSON output (web banner), not
+    just stderr, so 'Updated now' never sits above hours-old numbers."""
+    monkeypatch.setattr(m, "CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(m, "CACHE_TTL", 1800)
+    monkeypatch.setattr(m, "PRICE_TTL", 0)
+    monkeypatch.setattr(m, "STALE_MAX", 86400)
+    monkeypatch.setenv("HASHRATE_NO_API_KEY", "fake")
+    url = "https://hashrate.no/api/v2/coins?apiKey=fake&coin=PRL"
+    m.cache_put(m.cache_path(url), {"PRL": {"price": {"USD": 1}}})
+    old = time.time() - 7200
+    os.utime(m.cache_path(url), (old, old))
+    monkeypatch.setattr(m, "http_json",
+                        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("down")))
+    assert m.hr_fetch("/coins", {"coin": "PRL"}) == {"PRL": {"price": {"USD": 1}}}
+    assert any("hashrate.no/coins" in k for k in m._stale_notes)
+    payload = m.attach_fetch_warnings({"mode": "summary"})
+    assert payload["stale_warnings"] and "cached copy" in payload["stale_warnings"][0]
+    assert "warning:" in capsys.readouterr().err
+
+
+def test_stale_copy_over_cap_does_not_warn_when_fetch_succeeds(monkeypatch, tmp_path, capsys):
+    """A too-old cached entry is only mentioned when the live fetch fails."""
+    monkeypatch.setattr(m, "CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(m, "CACHE_TTL", 1800)
+    monkeypatch.setattr(m, "PRICE_TTL", 0)
+    monkeypatch.setattr(m, "STALE_MAX", 60)
+    monkeypatch.setenv("HASHRATE_NO_API_KEY", "fake")
+    url = "https://hashrate.no/api/v2/coins?apiKey=fake&coin=PRL"
+    m.cache_put(m.cache_path(url), {"old": True})
+    old = time.time() - 3600
+    os.utime(m.cache_path(url), (old, old))
+    monkeypatch.setattr(m, "http_json", lambda *a, **k: {"fresh": True})
+    assert m.cached_fetch(url, {}) == {"fresh": True}
+    assert capsys.readouterr().err == ""
+
+
+def test_api_key_is_redacted_from_warnings_and_errors(monkeypatch, tmp_path):
+    """Key text must never reach stderr, JSON or error messages."""
+    monkeypatch.setattr(m, "CACHE_DIR", str(tmp_path))
+    monkeypatch.setenv("HASHRATE_NO_API_KEY", "super-secret-key-123")
+    assert "super-secret-key-123" not in m._redact("fetch failed https://x/apiKey=super-secret-key-123&a=1")
+    assert "apiKey=***" in m._redact("https://x/apiKey=anything")
+    err = RuntimeError("bad url https://hashrate.no/api/v2/coins?apiKey=super-secret-key-123&coin=PRL")
+    m._fetch_failures.clear()
+    m.note_failure("coins PRL", err)
+    assert "super-secret-key-123" not in m._fetch_failures[0][1]
+    payload = m.attach_fetch_warnings({"mode": "summary"})
+    assert "super-secret-key-123" not in json.dumps(payload)
+
+
+def test_cache_files_and_dir_are_private(monkeypatch, tmp_path):
+    """HiveOS payloads are cached on disk: dir 0700, files 0600."""
+    cache = tmp_path / "cache"
+    monkeypatch.setattr(m, "CACHE_DIR", str(cache))
+    m.cache_put(str(cache / "x.json"), {"a": 1})
+    assert (cache.stat().st_mode & 0o777) == 0o700
+    assert ((cache / "x.json").stat().st_mode & 0o777) == 0o600
+
+
+def test_hive_fetch_raises_not_exits_when_cache_off(monkeypatch, tmp_path):
+    """With caching off, a HiveOS error must raise RuntimeError (so the caller
+    can degrade), never sys.exit from http_json — i.e. it is always fetched
+    quietly."""
+    monkeypatch.setattr(m, "CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(m, "CACHE_TTL", 0)
+    seen = {}
+
+    def http(url, headers, quiet=False):
+        seen["quiet"] = quiet
+        raise RuntimeError("HTTP 403")
+
+    monkeypatch.setattr(m, "http_json", http)
+    with pytest.raises(RuntimeError):
+        m.hive_fetch("/farms", {"Authorization": "Bearer x"})
+    assert seen["quiet"] is True
+
+
+def test_per_coin_miss_is_not_a_quota_block(monkeypatch, tmp_path):
+    """{"detail": "Coin not found"} for a delisted ticker must not suppress the
+    rest of the run; a real quota body still blocks."""
+    monkeypatch.setattr(m, "CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(m, "CACHE_TTL", 1800)
+    monkeypatch.setattr(m, "FORCE_REFRESH", False)
+    monkeypatch.setattr(m, "_quota_body_this_run", None)
+    monkeypatch.setenv("HASHRATE_NO_API_KEY", "fake")
+    calls = []
+
+    def http(url, headers, quiet=False):
+        calls.append(url)
+        if "coin=EPIC" in url:
+            return {"title": "An error occurred", "detail": "Coin not found"}
+        return {"ok": True}
+
+    monkeypatch.setattr(m, "http_json", http)
+    ep = "https://hashrate.no/api/v2/benchmarks?apiKey=fake&coin=EPIC"
+    other = "https://hashrate.no/api/v2/benchmarks?apiKey=fake&coin=PRL"
+    assert m.cached_fetch(ep, {}) == {"title": "An error occurred", "detail": "Coin not found"}
+    assert m.cached_fetch(other, {}) == {"ok": True}, "a missing coin must not block other calls"
+    assert m.quota_blocked_body() is None
+    assert len(calls) == 2
+
+
+def test_quota_error_without_stale_raises_and_stays_blocked(monkeypatch, tmp_path):
+    """No cached copy -> HashrateApiError (exit 2), and the block still costs
+    one API call, not one per endpoint. A different key is not blocked."""
+    monkeypatch.setattr(m, "CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(m, "CACHE_TTL", 1800)
+    monkeypatch.setattr(m, "QUOTA_BACKOFF", 60)
+    monkeypatch.setattr(m, "FORCE_REFRESH", False)
+    monkeypatch.setattr(m, "_quota_body_this_run", None)
+    monkeypatch.setenv("HASHRATE_NO_API_KEY", "fake")
+    calls = []
+    err = {"title": "An error occurred", "detail": "Monthly usage exceeded"}
+    monkeypatch.setattr(m, "http_json", lambda url, headers, quiet=False: (calls.append(url), err)[1])
+    with pytest.raises(m.HashrateApiError):
+        m.hr_fetch("/coins", {"coin": "PRL"})
+    with pytest.raises(m.HashrateApiError):
+        m.hr_fetch("/coins", {"coin": "QUAN"})
+    assert len(calls) == 1, "the block should be remembered for QUOTA_BACKOFF"
+    monkeypatch.setenv("HASHRATE_NO_API_KEY", "other-key")
+    assert m.quota_blocked_body() is None, "fixing/changing the key clears the block"
+
+
+def test_benchmarks_prefetched_once_per_coin(fake_api, monkeypatch):
+    """Every coin the run prices gets exactly one /benchmarks call, issued
+    concurrently (not one after another), and the yields still derive."""
+    monkeypatch.setenv("COINS", "IRON")
+    m._bench_cache.clear()
+    active, peak = [0], [0]
+    lock = threading.Lock()
+    real = m.benchmarks_for
+
+    def slow_bench(coin):
+        with lock:
+            active[0] += 1
+            peak[0] = max(peak[0], active[0])
+        time.sleep(0.05)
+        try:
+            return real(coin)
+        finally:
+            with lock:
+                active[0] -= 1
+
+    monkeypatch.setattr(m, "benchmarks_for", slow_bench)
+    m.hr_fetch_all_devices("gpu", 0.10)
+    bench_calls = [u for u in fake_api if "/benchmarks" in u]
+    coins = [u.split("coin=")[1] for u in bench_calls]
+    assert len(coins) == len(set(coins)), f"benchmark fetched twice: {coins}"
+    assert "IRON" in coins and "EPIC-PROGPOW" in coins
+    assert peak[0] >= 2, "benchmarks were fetched sequentially"
+
+
+def test_hive_fallback_detail_failure_does_not_crash(monkeypatch):
+    """A worker whose detail fetch fails in the monitor-role fallback branch
+    must still come through (no GPU rows, no live stats) instead of raising."""
+    def fake_fetch(path, headers, quiet=False):
+        if path == "/farms":
+            return [{"id": 1, "name": "Farm"}]
+        if path == "/farms/1/workers/gpus":
+            raise RuntimeError("403 monitor role")
+        if path == "/farms/1/workers":
+            return [{"id": 5, "name": "mon-rig", "stats": {"online": True},
+                     "flight_sheet": {"items": [{"coin": "PRL"}]}}]
+        if path == "/farms/1/workers/5":
+            raise RuntimeError("detail failed")
+        raise AssertionError(f"unexpected fetch {path}")
+
+    monkeypatch.setenv("HIVEOS_API_KEY", "fake")
+    monkeypatch.setattr(m, "hive_fetch", fake_fetch)
+    inventory, skipped = m.hive_inventory(1, online_only=True, no_live_stats=False)
+    assert skipped == []
+    assert len(inventory) == 1
+    assert inventory[0]["rig"] == "mon-rig" and inventory[0]["gpu"] is None
+    assert inventory[0]["mining_coins"] == ["PRL"]
+
+
+def test_cpu_kind_not_fetched_for_gpu_only_fleet(monkeypatch):
+    """A GPU-only fleet must not pay for the CPU estimate table + benchmarks."""
+    inventory = [{"farm": "f", "rig": "gpu-rig", "status": "online", "gpu": "Test 5090",
+                  "mining_coins": ["BTC"], "rig_power_draw": 300}]
+    monkeypatch.setattr(m, "hive_inventory",
+                        lambda farm, online_only=True, no_live_stats=False: (inventory, []))
+    monkeypatch.setattr(m, "local_coins_file", lambda: "")
+    kinds = []
+
+    def fake_hrad(kind, cost):
+        kinds.append(kind)
+        return {}, {}, {}
+
+    monkeypatch.setattr(m, "hr_fetch_all_devices", fake_hrad)
+    args = SimpleNamespace(farm=None, rig=None, offline=False, no_live_stats=False,
+                           inventory_only=False, kind="gpu", cost=0.10,
+                           summary=True, format="json")
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        m.hive(args)
+    assert kinds == ["gpu"], f"cpu table fetched for a GPU-only fleet: {kinds}"
+
+
+def test_hive_fetch_cached_and_refresh(monkeypatch, tmp_path):
+    """HiveOS responses are cached briefly, --refresh fetches live and writes
+    the fresh copy through, and a failure older than HIVE_STALE_MAX raises."""
+    monkeypatch.setattr(m, "CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(m, "CACHE_TTL", 1800)
+    monkeypatch.setattr(m, "HIVE_TTL", 120)
+    monkeypatch.setattr(m, "HIVE_STALE_MAX", 900)
+    monkeypatch.setattr(m, "FORCE_REFRESH", False)
+    calls = []
+
+    def http(url, headers, quiet=False):
+        calls.append(url)
+        return {"n": len(calls)}
+
+    monkeypatch.setattr(m, "http_json", http)
+    headers = {"Authorization": "Bearer fake"}
+    assert m.hive_fetch("/farms", headers) == {"n": 1}
+    assert m.hive_fetch("/farms", headers) == {"n": 1}   # cached, no second call
+    monkeypatch.setattr(m, "FORCE_REFRESH", True)
+    assert m.hive_fetch("/farms", headers) == {"n": 2}   # refresh goes live
+    assert len(calls) == 2
+    monkeypatch.setattr(m, "FORCE_REFRESH", False)
+    assert m.hive_fetch("/farms", headers) == {"n": 2}, "refresh write-through must refresh the cache"
+    assert len(calls) == 2
+    # failure: a copy inside HIVE_STALE_MAX is served, an older one raises
+    def boom(url, headers, quiet=False):
+        raise RuntimeError("hive down")
+    monkeypatch.setattr(m, "http_json", boom)
+    # age the cached copy past HIVE_TTL (120 s) so hive_fetch tries to fetch
+    aged = time.time() - 600
+    path = m.cache_path(f"hive:{hashlib.sha256(b'Bearer fake').hexdigest()[:8]}"
+                        f"{m.HIVE}/farms")
+    os.utime(path, (aged, aged))
+    monkeypatch.setattr(m, "HIVE_STALE_MAX", 900)
+    assert m.hive_fetch("/farms", headers) == {"n": 2}   # 600s old, under the cap
+    monkeypatch.setattr(m, "HIVE_STALE_MAX", 300)
+    with pytest.raises(RuntimeError):
+        m.hive_fetch("/farms", headers)   # 600s old, over the cap
+
+
+def test_failures_group_by_endpoint_with_count(monkeypatch):
+    """An outage is one warning line per endpoint, not one per coin/worker."""
+    monkeypatch.setattr(m, "_fetch_failures", [], raising=False)
+    for coin in ("PRL", "EPIC", "QTC", "QUAN"):
+        m.note_failure(f"benchmarks {coin}", RuntimeError("HTTP 503 Service Unavailable"))
+    lines = m.attach_fetch_warnings({"mode": "summary"})["fetch_warnings"]
+    assert lines == ["benchmarks: RuntimeError: HTTP 503 Service Unavailable (x4)"]
+
+
+def test_stale_notes_group_by_endpoint_with_oldest_age(monkeypatch):
+    monkeypatch.setattr(m, "_stale_notes", {}, raising=False)
+    m.note_stale("hashrate.no/coins coin=PRL", 300)
+    m.note_stale("hashrate.no/coins coin=PRL", 900)
+    m.note_stale("hashrate.no/coins coin=EPIC", 500)
+    out = m.attach_fetch_warnings({"mode": "summary"})["stale_warnings"]
+    assert out == ["hashrate.no/coins: coin=EPIC, coin=PRL: serving 900s-old cached copy (x3)"]
+
+
+def test_coin_not_found_miss_is_not_a_warning(monkeypatch):
+    """'Coin not found' is a per-coin miss, not a failure: it must not put a
+    warning banner on every run for an unlisted ticker."""
+    monkeypatch.setattr(m, "_fetch_failures", [], raising=False)
+    m.note_failure("benchmarks EPIC", m.HashrateApiError("hashrate.no error body (HTTP 200): "
+                                                         '{"title": "An error occurred", "detail": "Coin not found"}'))
+    assert m._fetch_failures == []
+    assert "fetch_warnings" not in m.attach_fetch_warnings({"mode": "summary"})
+
+
+def test_only_leading_http_403_counts_as_monitor_role():
+    """The monitor-role case is a real HTTP 403 status; an error that merely
+    mentions 403 in its body (a 429 note, a farm id) is still a failure."""
+    assert m._ignorable_hive_error(RuntimeError("HTTP 403 Forbidden from https://example/farms/9/workers/gpus")) is True
+    assert m._ignorable_hive_error(RuntimeError('HTTP 429 Too Many Requests from x\n body: {"id": 403}')) is False
+    assert m._ignorable_hive_error(RuntimeError("HTTP 500 Internal Server Error from x\n body: 403 workers")) is False
+
+
+def test_hive_failures_group_across_worker_urls(monkeypatch):
+    """Per-worker HiveOS failures (URLs differ only by id) collapse to one line."""
+    monkeypatch.setattr(m, "_fetch_failures", [], raising=False)
+    for wid in ("aaa111", "bbb222", "ccc333"):
+        m.note_failure(f"HiveOS /farms/1147851/workers/{wid}",
+                       RuntimeError(f"HTTP 503 Service Unavailable from https://api.hiveos.farm/api/v2/farms/1147851/workers/{wid}\n body: busy"))
+    out = m.attach_fetch_warnings({"mode": "summary"})["fetch_warnings"]
+    assert len(out) == 1
+    assert out[0].startswith("HiveOS /farms/*/workers/*: RuntimeError: HTTP 503")
+    assert out[0].endswith("(x3)")
+    assert "aaa111" not in out[0] and "1147851" not in out[0]
+
+
+def test_hive_5xx_body_saying_no_results_is_still_recorded(monkeypatch):
+    """Only a hashrate.no error body gets the coin-miss pass."""
+    monkeypatch.setattr(m, "_fetch_failures", [], raising=False)
+    m.note_failure("HiveOS /farms/1/workers", RuntimeError('HTTP 502 Bad Gateway from x\n body: "no results"'))
+    assert len(m._fetch_failures) == 1
+
+
+def test_gpus_list_endpoint_label_is_kept_distinct(monkeypatch):
+    """A failed /workers/gpus farm GPU list must not merge with per-worker
+    detail failures in the warning grouping."""
+    monkeypatch.setattr(m, "_fetch_failures", [], raising=False)
+    err = RuntimeError("HTTP 503 Service Unavailable from https://x/y")
+    m.note_failure("HiveOS /farms/1147851/workers/gpus", err)
+    m.note_failure("HiveOS /farms/1147851/workers/abc123", err)
+    out = m.attach_fetch_warnings({"mode": "summary"})["fetch_warnings"]
+    assert len(out) == 2
+    assert any(line.startswith("HiveOS /farms/*/workers/gpus:") for line in out)
+    assert any(line.startswith("HiveOS /farms/*/workers/*:") for line in out)

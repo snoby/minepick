@@ -348,6 +348,7 @@ function paintDashboard(summary) {
     </section>
     ${switches.length ? `<aside id="dashboard-switches" class="opportunity-banner">Switching could add ${signedMoney(gains)}/day${missing ? " (+? on rigs with missing coin data)" : ""}</aside>` : ""}
     ${skippedWarning(summary.skipped_farms, (summary.rigs || []).length === 0)}
+    ${dataWarnings(summary)}
     <section aria-label="Fleet rigs"><div class="section-header"><h2>Rigs</h2><span class="muted">${esc(rigs.length)} rigs</span></div>
       ${rigs.length ? `<div class="table-wrap"><table id="dashboard-rigs" class="rigs-table"><thead><tr>${columns.map(([key, label, number]) => `<th scope="col" data-sort="${key}"${number ? ' data-type="number" class="numeric"' : ""}>${esc(label)}</th>`).join("")}</tr></thead><tbody>${rows}</tbody></table></div>` : '<div class="panel empty-state"><h3>No rigs found</h3><p>Adjust the farm or rig filters, or include offline rigs, then refresh.</p></div>'}
     </section>`;
@@ -373,6 +374,17 @@ function skippedWarning(items = [], noneLeft = false) {
   return noneLeft
     ? `<aside class="error-banner" role="alert">No rigs matched — skipped: ${list}. Farm filters take a farm id (the number behind a dropdown entry) or a farm name; a worker autocreate hash matches nothing. Check the Farm filter dropdown and Settings → Farms.</aside>`
     : `<aside class="warning-banner">Skipped farms: ${list}</aside>`;
+}
+// The CLI reports stale cache copies (stale_warnings) and swallowed fetch
+// failures (fetch_warnings) in its JSON. Surface both: "Updated now" must not
+// sit above numbers that are hours old.
+function dataWarnings(payload = {}) {
+  const stale = payload.stale_warnings || [];
+  const failed = payload.fetch_warnings || [];
+  const parts = [];
+  if (stale.length) parts.push(`Showing cached data instead of live: ${stale.map(esc).join("; ")}`);
+  if (failed.length) parts.push(`Some live data could not be fetched: ${failed.map(esc).join("; ")}`);
+  return parts.length ? `<aside class="warning-banner" role="status">${parts.join("<br>")}</aside>` : "";
 }
 // Column formatters return safe markup; all other values are escaped here.
 function dataTable(id, columns, rows) {
@@ -427,13 +439,13 @@ async function renderRigs(options = {}) {
   if (options.refresh) params.set("refresh", "1");
   await loadDataView("rigs", `/api/hive?${params}`, options, payload => {
     const gpuColumns = [["gpu", "GPU"], ["best_coin", "Best coin"], ["best_profit_day", "Best $/day", fmtMoney, true], ["live_hash", "Live hash", fmtHash, true], ["live_power", "Live power", fmtW, true], ["live_profit_day", "Live $/day", fmtMoney, true]];
-    document.getElementById("rigs-data").innerHTML = `<section class="stats-grid summary-strip">${[["GPUs", fmtNum(payload.gpus_total)], ["Profitable rigs", fmtNum(payload.profitable_rigs)], ["Cost $/kWh", fmtMoney(payload.cost)]].map(([label, value]) => `<article class="stat-card"><h2 class="stat-label">${label}</h2><strong class="stat-value">${value}</strong></article>`).join("")}</section>${payload.unmatched_models?.length ? `<aside class="warning-banner">Unmatched models: ${payload.unmatched_models.map(esc).join(", ")}</aside>` : ""}${skippedWarning(payload.skipped_farms, !(payload.rigs || []).length)}<div class="stack">${(payload.rigs || []).map((rig, index) => `<article class="card rig-card"><header class="card-header"><div><h2>${rig.pareto === true ? '<span class="pareto" aria-label="Pareto-efficient"></span> ' : ""}${esc(rig.rig)}</h2><p class="muted">${esc(rig.farm)} · ${rigStatus(rig.status)}</p></div><div class="rig-metrics"><span>${fmtW(rig.rig_watts)}</span>${rig.cpu_only ? "" : `<strong>Best ${fmtMoney(rig.rig_best_profit_day)}/day</strong>`}${rig.has_live_stats ? `<span class="live">LIVE ${fmtMoney(rig.rig_live_profit_day)}/day</span>` : ""}${rig.cpu_power_known === false ? ' <span class="muted">+? power</span>' : ""}</div></header><p class="rig-coins">Mining ${coinChips(rig.mining_coins)} · Split ${coinChips(Object.entries(rig.coin_split || {}).map(([coin, count]) => `${count}x${coin}`))}</p>${rig.cpu_only ? `<p class="muted">CPU-only rig${rig.cpu ? ` — ${esc(rig.cpu)}` : ""}${rig.cpu_hash ? ` · live ${fmtHash(rig.cpu_hash)}` : ""}</p>` : dataTable(`rig-gpus-${index}`, gpuColumns, rig.gpus || [])}</article>`).join("") || '<div class="panel empty-state">No rigs found. Adjust filters and refresh.</div>'}<section><div class="section-header"><h2>GPU models</h2></div>${dataTable("gpu-models", [["model", "Model"], ["count", "Count", fmtNum, true], ["best_coin", "Coin"], ["profit_day_each", "$/day each", fmtMoney, true]], payload.gpu_models || [])}</section></div>`;
+    document.getElementById("rigs-data").innerHTML = `<section class="stats-grid summary-strip">${[["GPUs", fmtNum(payload.gpus_total)], ["Profitable rigs", fmtNum(payload.profitable_rigs)], ["Cost $/kWh", fmtMoney(payload.cost)]].map(([label, value]) => `<article class="stat-card"><h2 class="stat-label">${label}</h2><strong class="stat-value">${value}</strong></article>`).join("")}</section>${payload.unmatched_models?.length ? `<aside class="warning-banner">Unmatched models: ${payload.unmatched_models.map(esc).join(", ")}</aside>` : ""}${skippedWarning(payload.skipped_farms, !(payload.rigs || []).length)}${dataWarnings(payload)}<div class="stack">${(payload.rigs || []).map((rig, index) => `<article class="card rig-card"><header class="card-header"><div><h2>${rig.pareto === true ? '<span class="pareto" aria-label="Pareto-efficient"></span> ' : ""}${esc(rig.rig)}</h2><p class="muted">${esc(rig.farm)} · ${rigStatus(rig.status)}</p></div><div class="rig-metrics"><span>${fmtW(rig.rig_watts)}</span>${rig.cpu_only ? "" : `<strong>Best ${fmtMoney(rig.rig_best_profit_day)}/day</strong>`}${rig.has_live_stats ? `<span class="live">LIVE ${fmtMoney(rig.rig_live_profit_day)}/day</span>` : ""}${rig.cpu_power_known === false ? ' <span class="muted">+? power</span>' : ""}</div></header><p class="rig-coins">Mining ${coinChips(rig.mining_coins)} · Split ${coinChips(Object.entries(rig.coin_split || {}).map(([coin, count]) => `${count}x${coin}`))}</p>${rig.cpu_only ? `<p class="muted">CPU-only rig${rig.cpu ? ` — ${esc(rig.cpu)}` : ""}${rig.cpu_hash ? ` · live ${fmtHash(rig.cpu_hash)}` : ""}</p>` : dataTable(`rig-gpus-${index}`, gpuColumns, rig.gpus || [])}</article>`).join("") || '<div class="panel empty-state">No rigs found. Adjust filters and refresh.</div>'}<section><div class="section-header"><h2>GPU models</h2></div>${dataTable("gpu-models", [["model", "Model"], ["count", "Count", fmtNum, true], ["best_coin", "Coin"], ["profit_day_each", "$/day each", fmtMoney, true]], payload.gpu_models || [])}</section></div>`;
   });
 }
 async function renderInventory(options = {}) {
   if (!document.getElementById("inventory-controls")) dataViewShell("inventory", "Inventory", "Every GPU across your configured farms", "");
   await loadDataView("inventory", `/api/inventory${options.refresh ? "?refresh=1" : ""}`, options, payload => {
-    document.getElementById("inventory-data").innerHTML = skippedWarning(payload.skipped_farms, !(payload.gpus || []).length) + dataTable("inventory-table", [["farm", "Farm"], ["rig", "Rig"], ["gpu", "GPU"], ["gpu_index", "Idx", fmtNum, true], ["status", "Status", rigStatus], ["mining_coins", "Mining", coinChips], ["live_hash", "Live hash", fmtHash, true], ["live_power", "Live power", fmtW, true]], payload.gpus || []);
+    document.getElementById("inventory-data").innerHTML = dataWarnings(payload) + skippedWarning(payload.skipped_farms, !(payload.gpus || []).length) + dataTable("inventory-table", [["farm", "Farm"], ["rig", "Rig"], ["gpu", "GPU"], ["gpu_index", "Idx", fmtNum, true], ["status", "Status", rigStatus], ["mining_coins", "Mining", coinChips], ["live_hash", "Live hash", fmtHash, true], ["live_power", "Live power", fmtW, true]], payload.gpus || []);
   });
 }
 async function renderRankings(options = {}) {
@@ -455,6 +467,8 @@ async function runRanking(kind) {
   if (!input.value.trim()) { error.textContent = `Enter a ${kind}.`; error.hidden = false; input.setAttribute("aria-invalid", "true"); return; }
   const requestKey = `rank-${kind}`, request = viewRequests[requestKey] = (viewRequests[requestKey] || 0) + 1;
   const current = () => state.view === "rankings" && form.isConnected && viewRequests[requestKey] === request;
+  // An explicit Run is a user action, so it forces a live hashrate.no call
+  // (one estimate/coins call); the auto-refresh timer does not.
   const params = new URLSearchParams({ [kind]: input.value.trim(), refresh: "1" });
   if (kind === "device") params.set("kind", document.getElementById("rank-device-kind").value);
   const cost = document.getElementById(`rank-${kind}-cost`).value;
@@ -467,7 +481,7 @@ async function runRanking(kind) {
     if (!current()) return;
     const rows = payload.rows || [];
     const columns = kind === "device" ? [["device", "Model"], ["coin", "Coin"], ["yield_day", "Yield/day", value => esc(fmtNum(value, 8)), true], ["revenue_day", "Revenue $/day", fmtMoney, true], ["profit_day", "Profit $/day", fmtMoney, true]] : [...new Set(rows.slice(0, 8).flatMap(row => Object.keys(row)))].map(key => [key, key, /revenue|profit|price/i.test(key) ? fmtMoney : value => esc(value == null ? "–" : String(value)), /revenue|profit|price/i.test(key)]);
-    results.innerHTML = dataTable(`ranking-${kind}-table`, columns, rows); bindTables(results); markUpdated();
+    results.innerHTML = dataWarnings(payload) + dataTable(`ranking-${kind}-table`, columns, rows); bindTables(results); markUpdated();
   } catch (failure) {
     if (current() && failure.status === 400) { error.textContent = [failure.error, failure.detail].filter(Boolean).join(": "); error.hidden = false; input.setAttribute("aria-invalid", "true"); }
   } finally {
@@ -628,18 +642,21 @@ function resetRefreshTimer() {
   state.refreshTimer = null;
   if (state.refresh !== "off" && state.view === "dashboard") {
     state.refreshTimer = setInterval(() => {
-      if (state.view === "dashboard") return refreshView();
+      // Timer ticks re-render without forcing a refresh: the web/CLI caches
+      // keep prices ~3 min fresh already, while a forced refresh costs live
+      // hashrate.no + HiveOS calls. Only the Refresh button forces.
+      if (state.view === "dashboard") return refreshView(false);
     }, Number(state.refresh) * 60 * 1000);
   }
 }
 
-async function refreshView() {
+async function refreshView(force = true) {
   if (state.refreshing) return;
   state.refreshing = true;
   const button = document.getElementById("refresh");
-  button.disabled = true;
-  try { await router({ refresh: true }); }
-  finally { state.refreshing = false; button.disabled = false; resetRefreshTimer(); }
+  if (button) button.disabled = true;
+  try { await router({ refresh: force }); }
+  finally { state.refreshing = false; if (button) button.disabled = false; resetRefreshTimer(); }
 }
 
 function init() {

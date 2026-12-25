@@ -10,22 +10,58 @@ import time
 REPO_DIR = Path(__file__).resolve().parent.parent
 _cache = {}
 _cache_lock = threading.Lock()
+# Fixed set of striped locks: a fill for one key never blocks a cached answer
+# for another (colliding stripes only serialize unrelated fills). Fixed size
+# means no pruning can drop a lock someone is holding.
+_KEY_LOCK_STRIPES = 64
+_key_locks = [threading.Lock() for _ in range(_KEY_LOCK_STRIPES)]
+
+
+def _lock_for(key):
+    return _key_locks[hash(key) % _KEY_LOCK_STRIPES]
 
 
 def cached(endpoint, params, refresh=False):
-    """Cache successful payloads; serialize fills to avoid duplicate CLI runs."""
+    """Cache successful payloads; serialize fills per key to avoid duplicate
+    CLI runs. refresh re-runs the CLI with --refresh (prices/estimates/HiveOS
+    live; benchmarks keep their own TTL). A refresh that lands while another
+    refresh of the same key is already running is reused — but a plain fill
+    that happened to be running when the click arrived does not satisfy a
+    refresh."""
     argv = build_argv(endpoint, params)
     key = (endpoint, tuple(argv))
     ttl = float(os.environ.get("MINEPICK_WEB_TTL", "60"))
-    with _cache_lock:
+    # _cache[key] = (landed_at, payload, was_refresh)
+
+    def fresh():
         entry = _cache.get(key)
-        if not refresh and entry is not None and time.monotonic() - entry[0] < ttl:
+        if entry is not None and time.monotonic() - entry[0] < ttl:
             return entry[1]
-        payload = run_cli(argv)
-        _cache.pop(key, None)
-        _cache[key] = (time.monotonic(), payload)
-        while len(_cache) > 128:
-            del _cache[next(iter(_cache))]
+        return None
+
+    if not refresh:
+        with _cache_lock:
+            hit = fresh()
+        if hit is not None:
+            return hit
+    requested_at = time.monotonic()
+    with _lock_for(key):
+        if not refresh:
+            with _cache_lock:
+                hit = fresh()
+            if hit is not None:
+                return hit
+        else:
+            with _cache_lock:
+                entry = _cache.get(key)
+            if entry is not None and entry[2] and entry[0] >= requested_at:
+                return entry[1]   # another refresh already landed after we asked
+        payload = run_cli(argv + (["--refresh"] if refresh else []))
+        with _cache_lock:
+            _cache.pop(key, None)
+            _cache[key] = (time.monotonic(), payload, bool(refresh))
+            while len(_cache) > 128:
+                del _cache[next(iter(_cache))]
         return payload
 
 

@@ -19,12 +19,17 @@ Usage:
   minepick --hive --inventory-only                       # just list GPUs, no profitability join
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 import re
 import sys
-import urllib.request
+import threading
+import time
 import urllib.error
+import urllib.parse
+import urllib.request
 
 ENV_KEYS = ("HASHRATE_NO_API_KEY", "HIVEOS_API_KEY", "POWER_COST", "FARMS", "MODEL_ALIASES", "COINS", "OVERRIDES", "LIVE_STATS", "OFFLINE", "OCTOMINERS", "LOCAL_COINS_FILE")
 
@@ -53,20 +58,192 @@ def load_envfile() -> None:
 
 
 CACHE_DIR = os.path.expanduser("~/.cache/minepick")
-CACHE_TTL = int(os.environ.get("MINEPICK_CACHE_TTL", "1800"))  # seconds, default 30 min
+CACHE_TTL = int(os.environ.get("MINEPICK_CACHE_TTL", "1800"))    # estimates, seconds
+PRICE_TTL = int(os.environ.get("MINEPICK_PRICE_TTL", "180"))     # /coins prices
+BENCH_TTL = int(os.environ.get("MINEPICK_BENCH_TTL", "21600"))   # /benchmarks (near-static)
+HIVE_TTL = int(os.environ.get("MINEPICK_HIVE_TTL", "120"))       # HiveOS inventory/detail
+HIVE_STALE_MAX = int(os.environ.get("MINEPICK_HIVE_STALE_MAX", "900"))  # max stale HiveOS age
+QUOTA_BACKOFF = int(os.environ.get("MINEPICK_QUOTA_BACKOFF", "60"))
+STALE_MAX = int(os.environ.get("MINEPICK_STALE_MAX", "86400"))  # oldest hashrate.no copy served
+FORCE_REFRESH = False   # set by --refresh: prices/estimates/HiveOS go live
+_QUOTA_SENTINEL = "quota_blocked.sentinel"
+_quota_body_this_run = None   # {"ak","body","at"} first quota/auth refusal seen by this process
+_quota_lock = threading.Lock()
+_refresh_memo = {}      # cache_key -> payload: one --refresh run fetches each URL once
+_fetch_failures = []    # (label, "ErrType: msg") calls whose error was swallowed
+_stale_notes = {}       # label -> {"max_age": int, "count": int} cached copies served
+
+
+def _redact(text: str) -> str:
+    """Strip API keys from text headed for stderr, JSON output or errors."""
+    key = os.environ.get("HASHRATE_NO_API_KEY", "").strip()
+    if key and len(key) >= 6:
+        text = text.replace(key, "***")
+    return re.sub(r"(apiKey=)[^&\s]+", r"\1***", text)
+
+
+def note_failure(label: str, err) -> None:
+    """Remember a call whose failure a helper swallowed, so the run can report
+    it instead of silently showing missing numbers. Per-coin "Coin not found"
+    misses are not failures — hashrate.no simply doesn't list that ticker — but
+    only a hashrate.no error body gets that pass: a HiveOS 5xx whose body
+    happens to say "no results" is a real failure."""
+    if isinstance(err, HashrateApiError) and _MISS_RE.search(str(err)):
+        return
+    line = _redact(f"{type(err).__name__}: {str(err).splitlines()[0][:200]}")
+    _fetch_failures.append((label, line))
+
+
+def note_stale(label: str, age: float) -> None:
+    """Remember that a cached copy was served in place of live data, so the
+    output (CLI JSON and the web banner) can say the numbers are old."""
+    label = _redact(label)
+    rec = _stale_notes.setdefault(label, {"max_age": 0, "count": 0})
+    rec["max_age"] = max(rec["max_age"], int(age))
+    rec["count"] += 1
+    sys.stderr.write(f"minepick: warning: {label}: serving {int(age)}s-old cached copy\n")
+
+
+def _split_label(label: str) -> tuple:
+    """Split a warning label into (endpoint, resource): 'benchmarks PRL' ->
+    ('benchmarks', 'PRL'), 'HiveOS /farms/1/workers/abc' ->
+    ('HiveOS /farms/*/workers/*', '')."""
+    parts = label.split()
+    if not parts:
+        return "", ""
+    if parts[0] == "HiveOS":
+        path = parts[1] if len(parts) > 1 else ""
+        path = re.sub(r"/farms/[^/]+", "/farms/*", path)
+        # keep the literal gpus list separate from per-worker detail paths
+        path = re.sub(r"/workers/(?!gpus(?:/|$))[^/]+", "/workers/*", path)
+        return f"HiveOS {path}", " ".join(parts[2:])
+    return parts[0], " ".join(parts[1:])
+
+
+def _norm_msg(line: str) -> str:
+    """Drop URLs (they carry per-worker/per-farm ids) so one outage groups."""
+    return re.sub(r"https?://\S+", "<url>", line)
+
+
+def _grouped_failures() -> list:
+    """One line per endpoint + error, with a count: an outage is one banner
+    line, not one per worker or per coin."""
+    counts = {}
+    for label, line in _fetch_failures:
+        ep, _ = _split_label(label)
+        key = (ep, _norm_msg(line))
+        counts[key] = counts.get(key, 0) + 1
+    return [f"{ep}: {line}" + (f" (x{n})" if n > 1 else "")
+            for (ep, line), n in sorted(counts.items())]
+
+
+def _grouped_stale() -> list:
+    """One line per endpoint: oldest age, how many resources, a few names."""
+    groups = {}
+    for label, rec in sorted(_stale_notes.items()):
+        ep, rest = _split_label(label)
+        grp = groups.setdefault(ep, {"max_age": 0, "count": 0, "names": []})
+        grp["max_age"] = max(grp["max_age"], rec["max_age"])
+        grp["count"] += rec["count"]
+        if rest and rest not in grp["names"]:
+            grp["names"].append(rest)
+    out = []
+    for ep, grp in sorted(groups.items()):
+        names = grp["names"]
+        extra = (f": {', '.join(names[:4])}" + (" …" if len(names) > 4 else "")) if names else ""
+        line = f"{ep}{extra}: serving {grp['max_age']}s-old cached copy"
+        if grp["count"] > 1:
+            line += f" (x{grp['count']})"
+        out.append(line)
+    return out
+
+
+def report_fetch_failures() -> None:
+    for line in _grouped_failures():
+        sys.stderr.write(f"minepick: warning: {line}\n")
+
+
+def attach_fetch_warnings(payload: dict) -> dict:
+    """JSON output carries the swallowed failures and stale-data notes when
+    there are any, so partial or old data never looks current."""
+    if _fetch_failures:
+        payload["fetch_warnings"] = _grouped_failures()
+    if _stale_notes:
+        payload["stale_warnings"] = _grouped_stale()
+    return payload
+
+
+def _ignorable_hive_error(exc) -> bool:
+    """A real HTTP 403 on /workers/gpus is normal for monitor-role keys; match
+    the status prefix only, so an error that merely mentions 403 in its body
+    (a 429 quota note, a farm id) is still recorded."""
+    return str(exc).startswith("HTTP 403 ")
+
+
+def _api_key_hash() -> str:
+    """Short, non-reversible caller identity (never the key itself)."""
+    return hashlib.sha256(os.environ.get("HASHRATE_NO_API_KEY", "").encode()).hexdigest()[:8]
+
+
+def cache_key(url: str) -> str:
+    """Stable identity for a request URL, used as the cache key.
+
+    apiKey names the caller, not the payload — dropping it keeps prices and
+    benchmarks warm across key rotation. The *Estimates endpoints are the
+    exception: they carry the account's custom hashrates, so a hash of the key
+    stays in the key there (a rotated/other account must not reuse them).
+    powerCost changes only the *Estimates* profit columns, so it is noise on
+    /coins and /benchmarks and those calls collapse to one entry.
+    """
+    base, sep, query = url.partition("?")
+    if not sep:
+        return url
+    keep = []
+    ak = ""
+    for item in query.split("&"):
+        k, _, v = item.partition("=")
+        if k == "apiKey":
+            ak = v
+            continue
+        if k == "powerCost" and "Estimate" not in base:
+            continue
+        keep.append(item)
+    if ak and "Estimate" in base:
+        keep.append("ak=" + hashlib.sha256(ak.encode()).hexdigest()[:8])
+    return base + ("?" + "&".join(sorted(keep)) if keep else "")
 
 
 def cache_path(key: str) -> str:
-    import hashlib
-    h = hashlib.sha256(key.encode()).hexdigest()[:24]
+    h = hashlib.sha256(cache_key(key).encode()).hexdigest()[:24]
     return os.path.join(CACHE_DIR, f"{h}.json")
 
 
-def cache_get(key: str):
+def ttl_for(key: str) -> int:
+    """Tiered TTL: prices short (they move), estimates medium, benchmarks long.
+
+    --refresh drops prices, estimates and HiveOS to live; benchmarks stay on
+    their long TTL because they are near-static and cost one call per coin
+    (set MINEPICK_REFRESH_BENCHMARKS=1 to force them live too)."""
+    if CACHE_TTL <= 0:
+        return 0
+    k = cache_key(key)
+    if "/benchmarks" in k:
+        if FORCE_REFRESH and os.environ.get("MINEPICK_REFRESH_BENCHMARKS", "").strip().lower() in ("1", "true", "yes"):
+            return 0
+        return BENCH_TTL
+    if FORCE_REFRESH:
+        return 0
+    if "/coins" in k:
+        return PRICE_TTL
+    return CACHE_TTL
+
+
+def cache_get(key: str, ttl=None):
     path = cache_path(key)
+    limit = ttl_for(key) if ttl is None else ttl
     try:
         st = os.stat(path)
-        if __import__("time").time() - st.st_mtime < CACHE_TTL:
+        if time.time() - st.st_mtime < limit:
             with open(path) as fh:
                 return json.load(fh), path
     except (OSError, ValueError):
@@ -76,37 +253,203 @@ def cache_get(key: str):
 
 def cache_put(path: str, data) -> None:
     try:
-        os.makedirs(CACHE_DIR, exist_ok=True)
-        tmp = path + ".tmp"
+        _ensure_cache_dir()
+        # pid+tid in the temp name: two concurrent runs must not clobber each
+        # other's half-written file before the atomic rename
+        tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
         with open(tmp, "w") as fh:
             json.dump(data, fh)
+        try:
+            os.chmod(tmp, 0o600)   # cached payloads (HiveOS inventory) are private
+        except OSError:
+            pass
         os.replace(tmp, path)
     except OSError:
         pass
 
 
+def _ensure_cache_dir() -> None:
+    """Create CACHE_DIR 0700 (payloads are private); tighten an existing dir."""
+    os.makedirs(CACHE_DIR, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(CACHE_DIR, 0o700)
+    except OSError:
+        pass
+
+
+_MISS_RE = re.compile(r"coin not found|no coin selected|no results|unknown coin|not selected", re.I)
+_QUOTA_RE = re.compile(
+    r"\b(usage|quota|limit|exceeded|subscription|unauthori[sz]ed|forbidden|"
+    r"api ?key|invalid key|rate limit|too many|payment|expired|plan)\b", re.I)
+
+
+def _is_quota_block(data) -> bool:
+    """True only for account-level refusals (quota, bad key, plan limit).
+
+    Per-coin misses arrive the same way — {"detail": "Coin not found"} for a
+    delisted ticker, "No coin selected" for the unfiltered /benchmarks call —
+    and must NOT be remembered as a block, or one missing coin would suppress
+    every other call in the run."""
+    detail = f"{data.get('title') or ''} {data.get('detail') or ''}"
+    if _MISS_RE.search(detail):
+        return False
+    return bool(_QUOTA_RE.search(detail))
+
+
+def _quota_sentinel_path() -> str:
+    return os.path.join(CACHE_DIR, _QUOTA_SENTINEL)
+
+
+def _short_url(url: str) -> str:
+    """Readable label for a request: host + endpoint + the params that say
+    which coin/device it was about (never apiKey)."""
+    base, _, query = url.partition("?")
+    keep = []
+    for item in query.split("&"):
+        k, _, v = item.partition("=")
+        if k in ("coin", "ticker", "device", "exclude") and v:
+            keep.append(f"{k}={urllib.parse.unquote(v)}")
+    label = base.replace("https://hashrate.no/api/v2", "hashrate.no")
+    return label + (" " + " ".join(keep) if keep else "")
+
+
+def quota_blocked_body():
+    """Error body remembered for QUOTA_BACKOFF seconds after a quota/auth error
+    came back, so one block costs one failed call instead of one per endpoint
+    on every run. Keyed by the API key's hash so fixing or changing the key
+    clears the block. None when not blocked."""
+    with _quota_lock:
+        run = _quota_body_this_run
+    if run and run.get("ak") == _api_key_hash():
+        return run.get("body")           # already blocked in this run (even on --refresh)
+    if CACHE_TTL <= 0 or FORCE_REFRESH:
+        # cache off: no sentinel; refresh: try the API once
+        return None
+    try:
+        with open(_quota_sentinel_path()) as fh:
+            sent = json.load(fh)
+        if not isinstance(sent, dict) or sent.get("ak") != _api_key_hash():
+            return None
+        if time.time() - float(sent.get("at", 0)) < QUOTA_BACKOFF:
+            return sent.get("body")
+    except (OSError, ValueError, TypeError):
+        pass
+    return None
+
+
+def mark_quota_blocked(body) -> None:
+    global _quota_body_this_run
+    with _quota_lock:
+        _quota_body_this_run = {"ak": _api_key_hash(), "body": body, "at": time.time()}
+    if CACHE_TTL <= 0:
+        return
+    try:
+        _ensure_cache_dir()
+        with open(_quota_sentinel_path(), "w") as fh:
+            json.dump({"at": time.time(), "body": body, "ak": _api_key_hash()}, fh)
+    except OSError:
+        pass
+
+
+def clear_quota_blocked(since=None) -> None:
+    """Forget the block. With `since` (when the successful request started),
+    only clear a block recorded before then: a fetch that began before the
+    block cannot prove it is over, and must not erase a newer refusal."""
+    global _quota_body_this_run
+    with _quota_lock:
+        cur = _quota_body_this_run
+        if since is not None and cur is not None and float(cur.get("at", 0)) > since:
+            return
+        _quota_body_this_run = None
+    try:
+        with open(_quota_sentinel_path()) as fh:
+            sent = json.load(fh)
+    except (OSError, ValueError):
+        return
+    if since is not None and isinstance(sent, dict) and float(sent.get("at", 0)) > since:
+        return
+    try:
+        os.unlink(_quota_sentinel_path())
+    except OSError:
+        pass
+
+
+def _warn_too_old(url: str, age) -> None:
+    """Say why no cached copy was served: too old. Only called once the live
+    fetch has already failed or been refused, so a good run stays quiet."""
+    if age is None:
+        return
+    sys.stderr.write(f"minepick: warning: cached copy of {_short_url(url)} is "
+                     f"{int(age)}s old, over MINEPICK_STALE_MAX={STALE_MAX}; "
+                     f"not serving it\n")
+
+
 def cached_fetch(url: str, headers: dict, quiet: bool = False):
-    """GET with disk cache (tokens stay off the wire). Error bodies (HTTP-200
-    {title, detail}) are NOT cached, so the last good copy survives quota blocks
-    and can be served stale by hr_fetch()."""
+    """GET with disk cache, tiered TTLs and stale fallback.
+
+    Error bodies (HTTP-200 {title, detail}) are never cached as data; the last
+    good copy is served stale, up to STALE_MAX seconds old, with a stderr note,
+    and a quota/auth refusal is remembered (QUOTA_BACKOFF) so it costs one
+    failed round trip instead of one per endpoint."""
+    key = cache_key(url)
+    if FORCE_REFRESH and key in _refresh_memo:
+        return _refresh_memo[key]
+
+    def done(payload):
+        if FORCE_REFRESH:
+            _refresh_memo[key] = payload
+        return payload
+
     hit, path = cache_get(url)
     if hit is not None:
         return hit
+    started = time.time()
+    stale, age, too_old = None, None, None
+    try:
+        age = started - os.stat(path).st_mtime
+        with open(path) as fh:
+            stale = json.load(fh)
+    except (OSError, ValueError):
+        stale, age = None, None
+    if stale is not None and age is not None and age > STALE_MAX:
+        too_old, stale = age, None   # warn only if we end up needing it
+    blocked = quota_blocked_body()
+    if blocked is not None:
+        # API is known to be refusing: the last good copy beats another round trip
+        if stale is not None:
+            note_stale(_short_url(url), age)
+            return done(stale)
+        _warn_too_old(url, too_old)
+        return blocked
     try:
         data = http_json(url, headers, quiet=quiet)
-    except Exception:
-        # on live failure, serve a stale cache entry rather than die
-        if os.path.exists(path):
-            try:
-                with open(path) as fh:
-                    return json.load(fh)
-            except (OSError, ValueError):
-                pass
+    except Exception as exc:
+        if stale is not None:
+            note_stale(_short_url(url), age)
+            return done(stale)
+        _warn_too_old(url, too_old)
         raise
     if isinstance(data, dict) and "detail" in data and "title" in data:
-        return data  # error body: don't poison the cache
+        if _is_quota_block(data):
+            mark_quota_blocked(data)
+        # error body is never stored as data; serve the last good copy if any
+        if stale is not None:
+            note_stale(_short_url(url), age)
+            return done(stale)
+        _warn_too_old(url, too_old)
+        return data
+    clear_quota_blocked(since=started)
     cache_put(path, data)
-    return data
+    return done(data)
+
+
+def _parallel(func, items, max_workers: int = 8):
+    """Run func over items in a small thread pool, results in input order."""
+    items = list(items)
+    if len(items) <= 1:
+        return [func(i) for i in items]
+    with ThreadPoolExecutor(max_workers=min(max_workers, len(items))) as ex:
+        return list(ex.map(func, items))
 
 
 API = "https://hashrate.no/api/v2"
@@ -138,14 +481,14 @@ def http_json(url: str, headers: dict, quiet: bool = False):
                                         "x-ratelimit-reset", "x-ratelimit-used", "x-quota-remaining",
                                         "x-quota-limit", "x-quota-reset", "cf-ray", "server",
                                         "content-type", "date")}
-        msg = (f"HTTP {e.code} {e.reason} from {url.split('?')[0]}\n"
-               f"  response headers: {json.dumps(interesting, indent=2) if interesting else '(none)'}\n"
-               f"  response body: {body or '(empty)'}")
+        msg = _redact(f"HTTP {e.code} {e.reason} from {url.split('?')[0]}\n"
+                      f"  response headers: {json.dumps(interesting, indent=2) if interesting else '(none)'}\n"
+                      f"  response body: {body or '(empty)'}")
         if quiet:
             raise RuntimeError(msg)
         fail(msg)
     except Exception as e:
-        msg = f"fetch failed ({url.split('?')[0]}): {type(e).__name__}: {e}"
+        msg = _redact(f"fetch failed ({url.split('?')[0]}): {type(e).__name__}: {e}")
         if quiet:
             raise RuntimeError(msg)
         fail(msg)
@@ -160,18 +503,58 @@ def hr_fetch(path: str, params: dict) -> dict:
     if not key:
         fail("HASHRATE_NO_API_KEY not set in environment")
     qs = "&".join(f"{k}={urllib.request.quote(str(v))}" for k, v in params.items() if v is not None)
-    url = f"{API}{path}?apiKey={key}" + (f"&{qs}" if qs else "")
-    data = cached_fetch(url, {})
+    url = f"{API}{path}?apiKey={urllib.request.quote(key, safe='')}" + (f"&{qs}" if qs else "")
+    # quiet: let cached_fetch's stale fallback work (fail() would sys.exit from
+    # inside a worker thread and skip it); __main__ turns an uncaught error
+    # into the same one-line JSON error the CLI always printed.
+    data = cached_fetch(url, {}, quiet=True)
     # API errors (quota exceeded, bad key...) arrive as 200 with {title, detail};
     # error bodies are never cached, so a hit here is always a last good copy — keep it
     if isinstance(data, dict) and "detail" in data and "title" in data:
-        raise HashrateApiError(f"hashrate.no error body (HTTP 200): {json.dumps(data)}\n  url: {url.split('apiKey=')[0]}...")
+        raise HashrateApiError(_redact(f"hashrate.no error body (HTTP 200): {json.dumps(data)}\n"
+                                        f"  url: {url.split('apiKey=')[0]}..."))
     return data
 
 
 def hive_fetch(path: str, headers: dict, quiet: bool = False):
-    # HiveOS responses are NEVER cached — flight sheets change; always live
-    return http_json(f"{HIVE}{path}", headers, quiet=quiet)
+    """HiveOS GET with a short read-through cache (HIVE_TTL, 120 s default).
+
+    Flight sheets change, so the TTL is short and `--refresh` fetches live
+    (the fresh copy is written through, so the next normal run is never older
+    than the refresh). With caching off (`MINEPICK_CACHE_TTL=0` or
+    `MINEPICK_HIVE_TTL=0`) every call is live and there is no stale fallback.
+    The API token is hashed into the key so two accounts sharing CACHE_DIR
+    never see each other. On failure a copy up to HIVE_STALE_MAX old is served
+    (logged and listed in the run's stale warnings); with no usable copy the
+    error is raised as a RuntimeError — the caller that can't continue
+    (`/farms`) lets it reach __main__, which prints the CLI's JSON error; the
+    per-worker/per-rig calls catch it. Always raising here (never fail()
+    inside, quiet=True in both branches) keeps the stale fallback reachable."""
+    ident = hashlib.sha256((headers.get("Authorization") or "").encode()).hexdigest()[:8]
+    key = f"hive:{ident}{HIVE}{path}"
+    if CACHE_TTL <= 0 or HIVE_TTL <= 0:
+        return http_json(f"{HIVE}{path}", headers, quiet=True)
+    ttl = 0 if FORCE_REFRESH else HIVE_TTL
+    hit, cachefile = cache_get(key, ttl=ttl)
+    if hit is not None:
+        return hit
+    try:
+        # quiet always: an HTTP error must raise (so the stale copy can win)
+        # rather than sys.exit() out of here
+        data = http_json(f"{HIVE}{path}", headers, quiet=True)
+    except Exception as exc:
+        try:
+            age = time.time() - os.stat(cachefile).st_mtime
+            if age <= HIVE_STALE_MAX:
+                with open(cachefile) as fh:
+                    stale = json.load(fh)
+                note_stale(f"HiveOS {path}", age)
+                return stale
+        except (OSError, ValueError):
+            pass
+        raise exc
+    cache_put(cachefile, data)
+    return data
 
 
 def rows(payload) -> list:
@@ -256,7 +639,8 @@ def coin_yield_from_coins_endpoint(coin, cost):
     VRSC on CPUs since XEL pays more) no longer appear there at all."""
     try:
         payload = hr_fetch("/coins", {"coin": coin, "powerCost": cost})
-    except RuntimeError:
+    except RuntimeError as exc:
+        note_failure(f"coins {coin}", exc)
         return None
     if not isinstance(payload, dict):
         return None
@@ -285,6 +669,16 @@ def hr_fetch_all_devices(kind: str, cost) -> dict:
         s = row["device_id"]
         table[s] = row
 
+    preferred = [c.strip().upper() for c in (os.environ.get("COINS") or "").split(",") if c.strip()]
+
+    # Benchmarks are per-coin, so every coin the run will price needs its own
+    # call: the coins in the estimate payload plus the preferred coins (which
+    # the gap-fill below prices even when no estimate row mentions them).
+    # Fetch them once, in parallel: the loops below then hit _bench_cache
+    # instead of making sequential HTTP calls.
+    _parallel(benchmarks_for, sorted({(r.get("coin") or "").upper()
+                                      for r in parsed if r.get("coin")} | set(preferred)))
+
     # yield-per-hashrate per coin, derived from the main estimate rows + benchmarks
     yield_rates = {}
     for row in parsed:
@@ -300,11 +694,15 @@ def hr_fetch_all_devices(kind: str, cost) -> dict:
         except (RuntimeError, TypeError, ValueError):
             continue
 
-    preferred = [c.strip().upper() for c in (os.environ.get("COINS") or "").split(",") if c.strip()]
-    for coin in preferred:
+    def _pref_fetch(coin):
         try:
-            cpayload = hr_fetch(f"/{KINDS[kind]}", {"coin": coin, "powerCost": cost})
-        except RuntimeError:
+            return coin, hr_fetch(f"/{KINDS[kind]}", {"coin": coin, "powerCost": cost})
+        except RuntimeError as exc:
+            note_failure(f"{KINDS[kind]} {coin}", exc)
+            return coin, None
+
+    for coin, cpayload in _parallel(_pref_fetch, preferred):
+        if cpayload is None:
             continue
         for row in parse_device_estimates(cpayload):
             if row.get("coin", "").upper() != coin:
@@ -320,11 +718,11 @@ def hr_fetch_all_devices(kind: str, cost) -> dict:
     # coin that is nobody's best coin has NO rows — take its yield from /coins
     # instead, or live-profit for the mined coin becomes uncomputable and the
     # fleet silently shows no mining values.
-    for c in preferred:
-        if c not in yield_rates:
-            y = coin_yield_from_coins_endpoint(c, cost)
-            if y:
-                yield_rates[c] = y
+    missing_yields = [c for c in preferred if c not in yield_rates]
+    for c, y in zip(missing_yields,
+                    _parallel(lambda c: coin_yield_from_coins_endpoint(c, cost), missing_yields)):
+        if y:
+            yield_rates[c] = y
 
     # full per-coin profit table for "what am I mining now" lookups: {slug|COIN: profit}
     per_coin = {}
@@ -440,7 +838,8 @@ def benchmarks_for(coin: str) -> dict:
         return _bench_cache[c]
     try:
         bmc = hr_fetch("/benchmarks", {"coin": c} if c else {})
-    except RuntimeError:
+    except RuntimeError as exc:
+        note_failure(f"benchmarks {c}", exc)
         bmc = {}
     _bench_cache[c] = bmc if isinstance(bmc, dict) else {}
     return _bench_cache[c]
@@ -458,18 +857,29 @@ def all_coins() -> dict:
         return _all_coins_payload
     try:
         p = hr_fetch("/coins", {})
-    except RuntimeError:
+    except RuntimeError as exc:
+        note_failure("coins list", exc)
         p = {}
     _all_coins_payload = p if isinstance(p, dict) and len(p) > 1 else {}
     return _all_coins_payload
 
 
+_coins_index = (None, {})   # (payload object, {TICKER: entry}) — built once per payload
+
+
 def coin_entry(ticker: str):
+    """Ticker -> /coins entry via an index built once per payload, not a linear
+    scan of every coin on every lookup."""
     t = (ticker or "").upper()
-    for it in all_coins().values():
-        if isinstance(it, dict) and str(it.get("ticker", "")).upper() == t:
-            return it
-    return None
+    payload = all_coins()
+    global _coins_index
+    if _coins_index[0] is not payload:
+        idx = {}
+        for it in payload.values():
+            if isinstance(it, dict) and it.get("ticker"):
+                idx.setdefault(str(it["ticker"]).upper(), it)
+        _coins_index = (payload, idx)
+    return _coins_index[1].get(t)
 
 
 def coin_price_lookup(ticker: str):
@@ -501,7 +911,9 @@ def coin_price_lookup(ticker: str):
                 if isinstance(it2, dict) and str(it2.get("ticker", "")).upper() == t:
                     v = float(it2["price"]["USD"])
                     break
-        except (RuntimeError, KeyError, TypeError, ValueError):
+        except (RuntimeError, KeyError, TypeError, ValueError) as exc:
+            if isinstance(exc, RuntimeError):
+                note_failure(f"coins {t}", exc)
             v = None
     if v is None:
         entry = _local_rows.get(t.lower())
@@ -854,48 +1266,54 @@ def hive_inventory(farm_id=None, online_only=True, no_live_stats=False) -> list:
         fid = farm.get("id")
         try:
             gpu_rows = rows(hive_fetch(f"/farms/{fid}/workers/gpus", headers, quiet=True))
-        except RuntimeError:
+        except RuntimeError as exc:
+            # 403 on /workers/gpus is normal for monitor-role keys; other errors are worth a warning
+            if not _ignorable_hive_error(exc):
+                note_failure(f"HiveOS /farms/{fid}/workers/gpus", exc)
             gpu_rows = []  # e.g. 403 for monitor-role farms — fall through to per-worker detail
-        # current mining coin per rig: from worker flight_sheet items
-        current_coins = {}
+        # one /workers call per farm: it carries flight sheets (current coin),
+        # online state and names — used to be fetched twice per farm
         try:
             wlist = rows(hive_fetch(f"/farms/{fid}/workers", headers, quiet=True))
-            for w0 in wlist:
-                fs = w0.get("flight_sheet") or {}
-                coins = [i.get("coin") for i in (fs.get("items") or []) if i.get("coin")]
-                current_coins[w0.get("id")] = coins
-        except RuntimeError:
-            current_coins = {}
+        except RuntimeError as exc:
+            note_failure(f"HiveOS /farms/{fid}/workers", exc)
+            wlist = []
+        current_coins = {}
+        online_map = {}
+        worker_names = {}
+        for w0 in wlist:
+            wid0 = w0.get("id")
+            fs = w0.get("flight_sheet") or {}
+            current_coins[wid0] = [i.get("coin") for i in (fs.get("items") or []) if i.get("coin")]
+            online_map[wid0] = (w0.get("stats") or {}).get("online")
+            worker_names[wid0] = w0.get("name")
         if gpu_rows:
-            # online state per worker from the worker list (not in /workers/gpus rows)
-            try:
-                wlist = rows(hive_fetch(f"/farms/{fid}/workers", headers, quiet=True))
-                online_map = {w0.get("id"): (w0.get("stats") or {}).get("online") for w0 in wlist}
-                worker_names = {w0.get("id"): w0.get("name") for w0 in wlist}
-            except RuntimeError:
-                online_map = {}
-                worker_names = {}
-            # live gpu_stats for online rigs (worker detail); cached per worker in this farm loop
+            # live gpu_stats for online rigs (worker detail), fetched in parallel
             live_map = {}
             if not no_live_stats:
-                for wid0, online0 in online_map.items():
-                    if not online0 or wid0 is None:
-                        continue
+                targets = [wid0 for wid0, online0 in online_map.items()
+                           if online0 and wid0 is not None]
+
+                def _worker_detail(wid0):
                     try:
-                        det0 = hive_fetch(f"/farms/{fid}/workers/{wid0}", headers, quiet=True)
-                        live_map[wid0] = {
-                            "gpu_stats": (det0.get("gpu_stats") or []) if isinstance(det0, dict) else [],
-                            "power": (det0.get("stats") or {}).get("power_draw") if isinstance(det0, dict) else None,
-                            "cpu": (((det0.get("hardware_info") or {}).get("cpu") or {}).get("model")
-                                    if isinstance(det0, dict) else None),
-                            # running miner's total hashrate in H/s (from miners_summary) —
-                            # this is where CPU-only rigs report their live hashrate
-                            "miner_hash": (sum((h.get("hash") or 0) for h in
-                                               ((det0.get("miners_summary") or {}).get("hashrates") or []))
-                                           or None) if isinstance(det0, dict) else None,
-                        }
-                    except RuntimeError:
+                        return wid0, hive_fetch(f"/farms/{fid}/workers/{wid0}", headers, quiet=True)
+                    except RuntimeError as exc:
+                        note_failure(f"HiveOS /farms/{fid}/workers/{wid0}", exc)
+                        return wid0, None
+
+                for wid0, det0 in _parallel(_worker_detail, targets):
+                    if not isinstance(det0, dict):
                         continue
+                    live_map[wid0] = {
+                        "gpu_stats": det0.get("gpu_stats") or [],
+                        "power": (det0.get("stats") or {}).get("power_draw"),
+                        "cpu": ((det0.get("hardware_info") or {}).get("cpu") or {}).get("model"),
+                        # running miner's total hashrate in H/s (from miners_summary) —
+                        # this is where CPU-only rigs report their live hashrate
+                        "miner_hash": (sum((h.get("hash") or 0) for h in
+                                           ((det0.get("miners_summary") or {}).get("hashrates") or []))
+                                       or None),
+                    }
             for g in gpu_rows:
                 worker = g.get("worker") or {}
                 wid = worker.get("id") or g.get("worker_id")
@@ -944,13 +1362,24 @@ def hive_inventory(farm_id=None, online_only=True, no_live_stats=False) -> list:
                 inventory.append(row)
             continue
         # fallback: worker list + per-worker detail (works for monitor-role farms)
-        try:
-            workers = rows(hive_fetch(f"/farms/{fid}/workers", headers, quiet=True))
-        except RuntimeError:
-            workers = []
+        workers = wlist  # already fetched once above
         if not workers:
             skipped.append({"farm_id": fid, "farm": farm.get("name", str(fid)),
                             "reason": "unauthorized/inaccessible"})
+        # per-worker details fetched up front, in parallel, for workers whose
+        # list entry carries no GPU inventory (one round trip instead of N)
+        need_detail = [w.get("id") for w in workers
+                       if w.get("id") and not (w.get("gpus") or [])
+                       and not (online_only and (w.get("stats") or {}).get("online") is False)]
+
+        def _fallback_detail(wid):
+            try:
+                return wid, hive_fetch(f"/farms/{fid}/workers/{wid}", headers, quiet=True)
+            except RuntimeError as exc:
+                note_failure(f"HiveOS /farms/{fid}/workers/{wid}", exc)
+                return wid, None
+
+        details = dict(_parallel(_fallback_detail, need_detail))
         for w in workers:
             wstats = w.get("stats") or {}
             online = wstats.get("online")
@@ -965,20 +1394,17 @@ def hive_inventory(farm_id=None, online_only=True, no_live_stats=False) -> list:
             cpu_power = None
             miner_hash = None
             if not gpus and w.get("id"):
-                try:
-                    det = hive_fetch(f"/farms/{fid}/workers/{w['id']}", headers, quiet=True)
-                    gpus = (det.get("gpu_info") or []) if isinstance(det, dict) else []
-                    if isinstance(det, dict):
-                        cpu = ((det.get("hardware_info") or {}).get("cpu") or {}).get("model")
-                        cpu_power = (det.get("stats") or {}).get("power_draw")
-                        miner_hash = (sum((h.get("hash") or 0) for h in
-                                          ((det.get("miners_summary") or {}).get("hashrates") or []))
-                                      or None)
-                    if online and not no_live_stats:
-                        gpu_stats = (det.get("gpu_stats") or []) if isinstance(det, dict) else None
-                        rig_power = (det.get("stats") or {}).get("power_draw")
-                except RuntimeError:
-                    gpus = []
+                det = details.get(w.get("id"))
+                gpus = (det.get("gpu_info") or []) if isinstance(det, dict) else []
+                if isinstance(det, dict):
+                    cpu = ((det.get("hardware_info") or {}).get("cpu") or {}).get("model")
+                    cpu_power = (det.get("stats") or {}).get("power_draw")
+                    miner_hash = (sum((h.get("hash") or 0) for h in
+                                      ((det.get("miners_summary") or {}).get("hashrates") or []))
+                                  or None)
+                if online and not no_live_stats and isinstance(det, dict):
+                    gpu_stats = det.get("gpu_stats") or None
+                    rig_power = (det.get("stats") or {}).get("power_draw")
             elif online and not no_live_stats:
                 gpu_stats = w.get("gpu_stats") or None
                 rig_power = wstats.get("power_draw")
@@ -1041,8 +1467,8 @@ def device_ranking(args):
         return
     out = rank_device_estimates(rows(payload))
     out = out[:1] if args.top else out[: args.limit]
-    json.dump({"kind": args.kind, "device": args.device, "cost": args.cost,
-               "count": len(out), "rows": out}, sys.stdout, indent=2)
+    json.dump(attach_fetch_warnings({"kind": args.kind, "device": args.device, "cost": args.cost,
+                                     "count": len(out), "rows": out}), sys.stdout, indent=2)
     sys.stdout.write("\n")
 
 
@@ -1050,8 +1476,8 @@ def coin_ranking(args):
     payload = hr_fetch("/coins", {"coin": args.coin, "powerCost": args.cost})
     out = [r for r in rows(payload)
            if str(r.get("ticker", r.get("coin", ""))).upper() == args.coin.upper()]
-    json.dump({"kind": "coin", "coin": args.coin, "cost": args.cost,
-               "count": len(out), "rows": out}, sys.stdout, indent=2)
+    json.dump(attach_fetch_warnings({"kind": "coin", "coin": args.coin, "cost": args.cost,
+                                     "count": len(out), "rows": out}), sys.stdout, indent=2)
     sys.stdout.write("\n")
 
 
@@ -1193,9 +1619,9 @@ def hive(args):
 
     if args.inventory_only:
         gpu_only = [i for i in inventory if i.get("gpu")]
-        json.dump({"mode": "inventory", "count": len(gpu_only),
-                   "skipped_farms": skipped, "gpus": gpu_only},
-                  sys.stdout, indent=2)  # inventory stays JSON always
+        inv = attach_fetch_warnings({"mode": "inventory", "count": len(gpu_only),
+                                     "skipped_farms": skipped, "gpus": gpu_only})
+        json.dump(inv, sys.stdout, indent=2)  # inventory stays JSON always
         sys.stdout.write("\n")
         return
 
@@ -1206,10 +1632,13 @@ def hive(args):
     # per-coin profit table + best rows that power their best-coin comparison.
     # Failing here only leaves CPU rigs unpriced — the report still renders.
     cpu_table, cpu_per_coin, cpu_yield_rates = {}, {}, {}
-    if not args.no_live_stats:
+    # only worth a CPU table (+ its benchmarks) when the fleet has CPU-only rows
+    has_cpu_rows = any(not i.get("gpu") for i in inventory)
+    if has_cpu_rows and not args.no_live_stats:
         try:
             cpu_table, cpu_per_coin, cpu_yield_rates = hr_fetch_all_devices("cpu", args.cost)
-        except RuntimeError:  # HashrateApiError is a RuntimeError; CPU rigs just stay unpriced
+        except RuntimeError as exc:  # HashrateApiError is a RuntimeError; CPU rigs just stay unpriced
+            note_failure("cpuEstimates", exc)
             cpu_table = cpu_per_coin = {}
             cpu_yield_rates = {}
 
@@ -1470,6 +1899,7 @@ def hive(args):
                          and r.get("mining_coins")
                          and (not r.get("cpu_only") or r.get("cpu_best_coin"))],
         }
+        attach_fetch_warnings(summary)
         if args.format == "table":
             print_table(summary)
         else:
@@ -1486,6 +1916,7 @@ def hive(args):
             "gpu_models": sorted(models.values(),
                                  key=lambda m: m.get("profit_day_each") or float("-inf"),
                                  reverse=True)}
+    attach_fetch_warnings(full)
     if args.format == "table":
         print_table(full)
     else:
@@ -1595,8 +2026,16 @@ def main():
     ap.add_argument("--offline", action="store_true", help="include offline rigs too (default: online rigs only)")
     ap.add_argument("--no-live-stats", action="store_true", help="skip live hashrate/power measurement from online rigs")
     ap.add_argument("--raw", action="store_true", help="emit hashrate.no API payload unmodified")
+    ap.add_argument("--refresh", action="store_true",
+                    help="refresh prices/estimates/HiveOS live (benchmarks stay cached)")
     args = ap.parse_args()
     load_envfile()
+    global FORCE_REFRESH, _quota_body_this_run, _refresh_memo, _fetch_failures, _stale_notes
+    FORCE_REFRESH = bool(args.refresh)
+    _quota_body_this_run = None   # fresh run: no quota block known yet
+    _refresh_memo = {}            # --refresh fetches each URL once per run
+    _fetch_failures = []          # swallowed failures, reported at the end
+    _stale_notes = {}             # label -> oldest age/count of cached copies served
     if args.farm is None and os.environ.get("FARMS"):
         args.farm = os.environ["FARMS"]  # comma-separated farm ids or names
     if os.environ.get("LIVE_STATS", "1").strip().lower() in ("0", "false", "no"):
@@ -1608,12 +2047,16 @@ def main():
         except ValueError:
             pass
 
-    if args.hive:
-        hive(args)
-    elif args.coin:
-        coin_ranking(args)
-    else:
-        device_ranking(args)
+    try:
+        if args.hive:
+            hive(args)
+        elif args.coin:
+            coin_ranking(args)
+        else:
+            device_ranking(args)
+    finally:
+        # also runs when the run aborts, so swallowed failures never go unsaid
+        report_fetch_failures()
 
 
 if __name__ == "__main__":
@@ -1623,3 +2066,5 @@ if __name__ == "__main__":
         print(json.dumps({"error": "hashrate_no_api", "detail": str(e),
                           "hint": "monthly API quota exceeded; wait for reset or upgrade plan"}))
         sys.exit(2)
+    except RuntimeError as e:
+        fail(_redact(str(e)))

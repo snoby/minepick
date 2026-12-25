@@ -67,12 +67,27 @@ control mechanism.
 
 ## Caching and environment
 
-- The CLI caches hashrate.no responses on disk for 30 minutes by default
-  (`MINEPICK_CACHE_TTL`, seconds); HiveOS responses are not disk-cached.
+- The CLI caches hashrate.no responses on disk with per-resource TTLs
+  (`MINEPICK_PRICE_TTL` 180 s, `MINEPICK_CACHE_TTL` 1800 s for estimate tables,
+  `MINEPICK_BENCH_TTL` 6 h, `MINEPICK_HIVE_TTL` 120 s for HiveOS inventory and
+  worker detail). A warm run costs ~0.1 s of disk reads; a fully live run is ~5 s.
 - The web layer separately caches successful data responses in memory for
-  60 seconds (`MINEPICK_WEB_TTL`). `refresh=1` forces a CLI re-run and updates the
-  web cache, but does **not** bypass the CLI's disk cache. Use Refresh after
-  changing settings to avoid waiting for the web cache to expire.
+  60 seconds (`MINEPICK_WEB_TTL`). `refresh=1` (the Refresh button) re-runs the
+  CLI with `--refresh`, which bypasses the CLI disk cache for prices, estimates
+  and HiveOS — so a click produces genuinely fresh data. `/benchmarks` stay on
+  their long TTL (`MINEPICK_REFRESH_BENCHMARKS=1` forces them live too).
+- The dashboard auto-refresh timer re-renders **without** forcing a refresh: the
+  web/CLI caches already keep prices within ~3 minutes, and a forced refresh on
+  every tick would spend live hashrate.no calls all day. Use the Refresh button
+  when you need live numbers now.
+- Fills are serialized per cache key (not globally), so a cached answer for one
+  endpoint returns while another endpoint's CLI run is still in flight.
+- A Rankings **Run** click is an explicit user action and sends `refresh=1` (one
+  live hashrate.no call); the auto-refresh timer never does.
+- Stale data and partial failures are visible: the CLI puts them in the JSON as
+  `stale_warnings` / `fetch_warnings`, and the dashboard, Rigs, Inventory and
+  Rankings views show them as a yellow warning banner instead of stamping old
+  numbers "Updated now".
 
 | Variable | Default | Purpose |
 |---|---|---|

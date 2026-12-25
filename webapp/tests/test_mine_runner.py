@@ -182,6 +182,115 @@ def test_cache_refresh_and_key(fake_cli, clean_cache):
     assert len(fake_cli.with_suffix(".runs").read_text().splitlines()) == 4
 
 
+def test_refresh_passes_cli_refresh_flag(fake_cli, clean_cache):
+    """refresh=1 must reach the CLI as --refresh so it also bypasses the CLI's
+    own disk cache; a plain cached hit must not carry the flag."""
+    import mine_runner
+    mine_runner.cached("summary", {"farm": "123"})
+    assert json.loads(fake_cli.with_suffix(".argv").read_text()) == [
+        "--hive", "--summary", "--format", "json", "--farm", "123"]
+    mine_runner.cached("summary", {"farm": "123"}, refresh=True)
+    assert "--refresh" in json.loads(fake_cli.with_suffix(".argv").read_text())
+    assert len(mine_runner._cache) == 1, "refresh must replace the same key"
+
+
+def test_cache_hit_not_blocked_by_other_key_fill(clean_cache, monkeypatch):
+    """A cached answer for one endpoint must return while another endpoint's
+    CLI subprocess is still running (per-key locks, no global stall)."""
+    import threading
+    import mine_runner
+    started = threading.Event()
+    release = threading.Event()
+
+    def run_cli(argv):
+        if "slow" in argv:
+            started.set()
+            release.wait(5)
+        return {"ok": True, "argv": argv}
+
+    monkeypatch.setattr(mine_runner, "run_cli", run_cli)
+    mine_runner.cached("hive", {"farm": "fast"})          # warm one key
+    slow = threading.Thread(target=mine_runner.cached, args=("summary", {"farm": "slow"}))
+    slow.start()
+    assert started.wait(3), "slow fill never started"
+    # the warmed key must be served immediately while 'slow' is in flight
+    assert mine_runner.cached("hive", {"farm": "fast"}) == {"ok": True, "argv": [
+        "--hive", "--format", "json", "--farm", "fast"]}
+    assert slow.is_alive(), "cached hit waited for the other key's CLI run"
+    release.set()
+    slow.join(3)
+
+
+def test_refresh_not_satisfied_by_running_plain_fill(clean_cache, monkeypatch):
+    """A Refresh clicked while a plain fill of the same key is still running
+    must run `--refresh`: the plain payload cannot stand in for it."""
+    import threading
+    import mine_runner
+    started, release = threading.Event(), threading.Event()
+    calls = []
+
+    def run_cli(argv):
+        calls.append(list(argv))
+        if "--refresh" not in argv:
+            started.set()
+            release.wait(5)
+        return {"refresh": "--refresh" in argv, "n": len(calls)}
+
+    monkeypatch.setattr(mine_runner, "run_cli", run_cli)
+    slow = threading.Thread(target=mine_runner.cached, args=("hive", {"farm": "x"}))
+    slow.start()
+    assert started.wait(3), "plain fill never started"
+    out = {}
+    click = threading.Thread(
+        target=lambda: out.setdefault("r", mine_runner.cached("hive", {"farm": "x"}, refresh=True)))
+    click.start()
+    release.set()
+    slow.join(5)
+    click.join(5)
+    assert out["r"]["refresh"] is True, "refresh click was answered by the plain fill"
+    assert sum(1 for c in calls if "--refresh" in c) == 1
+    assert len(calls) == 2
+
+
+def test_fills_on_different_stripes_run_concurrently(clean_cache, monkeypatch):
+    """Fills of two keys that land on different stripes overlap (a single
+    global fill lock would deadlock the barrier)."""
+    import threading
+    import mine_runner
+    # pick two (endpoint, params) pairs whose keys land on different stripes
+    pairs = [("hive", {"farm": f"f{i}"}) for i in range(40)]
+    keys = [(e, tuple(mine_runner.build_argv(e, p))) for e, p in pairs]
+    a, b = None, None
+    for i in range(len(keys)):
+        for j in range(i + 1, len(keys)):
+            if mine_runner._lock_for(keys[i]) is not mine_runner._lock_for(keys[j]):
+                a, b = pairs[i], pairs[j]
+                break
+        if a:
+            break
+    assert a and b, "no two stripes found"
+    barrier = threading.Barrier(2, timeout=5)
+    problems = []
+
+    def run_cli(argv):
+        try:
+            barrier.wait()      # passes only if both fills are in flight at once
+        except threading.BrokenBarrierError as exc:
+            problems.append(str(exc))
+        return {"argv": argv}
+
+    monkeypatch.setattr(mine_runner, "run_cli", run_cli)
+    t1 = threading.Thread(target=mine_runner.cached, args=a)
+    t2 = threading.Thread(target=mine_runner.cached, args=b)
+    t1.start()
+    t2.start()
+    t1.join(8)
+    t2.join(8)
+    assert problems == [], "fills on different stripes were serialized"
+    assert not t1.is_alive() and not t2.is_alive()
+    assert len(mine_runner._cache) == 2
+
+
 @pytest.mark.parametrize("endpoint,params,ignored", [
     ("summary", {}, {"coin": "BTC", "kind": "bad", "device": "x"}),
     ("hive", {}, {"coin": "BTC", "unknown": "x"}),
